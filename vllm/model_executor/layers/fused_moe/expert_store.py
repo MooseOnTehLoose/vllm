@@ -1,0 +1,248 @@
+# SPDX-License-Identifier: Apache-2.0
+"""NVMe tier for the MoE expert cache (experimental, off unless VLLM_MOE_STORE_DIRS is set).
+
+Without this tier every layer's experts live in pinned host RAM, so the whole model must fit in RAM. With it, expert weights live in
+files (one per layer and tensor, expert after expert, each record a multiple of 4 KiB) and RAM holds a pool of pinned expert buffers that
+is filled from the files by O_DIRECT reads on a thread pool. Reading an expert that is not in the pool is a "miss" of the host tier.
+
+    GPU slots (per layer)  <-  pinned RAM pool (one, shared by all layers, LFRU)  <-  expert files on NVMe
+
+Loading: the checkpoint loader writes into file-backed (mmap) tensors, so RAM use during load is bounded by the kernel's write-back, not
+by the model size. ``finalize`` flushes the pages and drops them from the page cache; later reads go straight to the drives.
+
+Environment:
+    VLLM_MOE_STORE_DIRS      comma separated directories for the expert files, used round robin (put them on different drives)
+    VLLM_MOE_STORE_RAM_GIB   size of the pinned pool (default 8)
+    VLLM_MOE_STORE_THREADS   reader threads (default 24)
+"""
+
+from __future__ import annotations
+
+import concurrent.futures as cf
+import math
+import mmap
+import os
+
+import torch
+
+from vllm.logger import init_logger
+
+logger = init_logger(__name__)
+
+_DIRS = [d for d in os.environ.get("VLLM_MOE_STORE_DIRS", "").split(",") if d]
+_RAM_GIB = float(os.environ.get("VLLM_MOE_STORE_RAM_GIB", "8"))
+_THREADS = int(os.environ.get("VLLM_MOE_STORE_THREADS", "24"))
+_ALIGN = 4096
+
+_files: dict[int, "FileTensor"] = {}  # data_ptr of the tensor -> its file
+_counter = 0
+_uid = 0
+_pool: "HostPool | None" = None
+
+
+def enabled() -> bool:
+    return bool(_DIRS)
+
+
+def _round_up(n: int, a: int = _ALIGN) -> int:
+    return (n + a - 1) // a * a
+
+
+class FileTensor:
+    """A tensor backed by a file: ``[num_experts, ...]``, expert ``e`` at byte ``e * rec``."""
+
+    def __init__(self, path: str, shape: tuple[int, ...], dtype: torch.dtype):
+        self.path = path
+        self.shape = tuple(shape)
+        self.dtype = dtype
+        self.rec = math.prod(shape[1:]) * torch.empty((), dtype=dtype).element_size()
+        self.nbytes = shape[0] * self.rec
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o644)
+        os.ftruncate(fd, self.nbytes)
+        self.mm = mmap.mmap(fd, self.nbytes)
+        os.close(fd)
+        self.tensor = torch.frombuffer(self.mm, dtype=dtype).view(self.shape)
+        self.fd = -1
+        self.direct = False
+
+    def finalize(self) -> None:
+        """After loading: write the pages out, drop them from the page cache, open for direct reads."""
+        if self.fd >= 0:
+            return
+        self.mm.flush()
+        try:
+            self.mm.madvise(mmap.MADV_DONTNEED)
+        except Exception:  # not fatal: the pages just stay mapped
+            pass
+        fd = os.open(self.path, os.O_RDONLY)
+        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+        os.close(fd)
+        flags = os.O_RDONLY
+        self.direct = self.rec % _ALIGN == 0 and hasattr(os, "O_DIRECT")
+        if self.direct:
+            flags |= os.O_DIRECT
+        self.fd = os.open(self.path, flags)
+
+
+def alloc(shape: tuple[int, ...], dtype: torch.dtype, name: str) -> torch.Tensor:
+    """Allocate an expert weight tensor in a file (round robin over the store directories)."""
+    global _counter
+    d = _DIRS[_counter % len(_DIRS)]
+    _counter += 1
+    os.makedirs(d, exist_ok=True)
+    ft = FileTensor(os.path.join(d, f"{os.getpid()}-{_counter}-{name}.bin"), shape, dtype)
+    _files[ft.tensor.data_ptr()] = ft
+    return ft.tensor
+
+
+class _Entry:
+    __slots__ = ("slot", "freq", "last", "fut", "ev")
+
+    def __init__(self, slot: int):
+        self.slot = slot
+        self.freq = 0
+        self.last = 0
+        self.fut: cf.Future | None = None
+        self.ev: torch.cuda.Event | None = None  # recorded after the copy to the GPU that reads this buffer
+
+
+class HostPool:
+    """Pinned expert buffers shared by every layer, filled from the expert files, evicted by LFRU."""
+
+    def __init__(self, slot_bytes: int):
+        self.slot_bytes = slot_bytes
+        self.n = max(int(_RAM_GIB * 2**30) // slot_bytes, 8)
+        self.buf = torch.empty(self.n * slot_bytes, dtype=torch.uint8, pin_memory=True)
+        assert self.buf.data_ptr() % _ALIGN == 0, "pinned pool is not 4 KiB aligned"
+        self.np = self.buf.numpy()
+        self.ex = cf.ThreadPoolExecutor(_THREADS, thread_name_prefix="moe-store")
+        self.map: dict[tuple[int, int], _Entry] = {}
+        self.owner: dict[int, tuple[int, int]] = {}
+        self.free = list(range(self.n))
+        self.clock = 0
+        self.hits = 0  # demanded expert was in the pool
+        self.misses = 0  # demanded expert had to be read (or was already being read for a promotion)
+        self.promoted = 0  # reads started ahead of demand
+        self.promoted_used = 0
+        self.bytes_read = 0
+        self._promo: set[tuple[int, int]] = set()
+        logger.info(
+            "Expert store: %d pinned buffers of %.1f MiB (%.1f GiB), %d reader threads, dirs %s",
+            self.n, slot_bytes / 2**20, self.n * slot_bytes / 2**30, _THREADS, _DIRS,
+        )
+
+    def _read(self, st: "ExpertStore", e: int, slot: int) -> None:
+        base = slot * self.slot_bytes
+        for ft, off in ((st.f13, 0), (st.f2, st.pad13)):
+            mv = memoryview(self.np[base + off : base + off + ft.rec])
+            pos, want = e * ft.rec, ft.rec
+            got = 0
+            while got < want:
+                n = os.preadv(ft.fd, [mv[got:]], pos + got)
+                if n <= 0:
+                    raise OSError(f"short read from {ft.path} at {pos + got}")
+                got += n
+        self.bytes_read += st.f13.rec + st.f2.rec
+
+    def _take(self) -> int:
+        if self.free:
+            return self.free.pop()
+        best, bs = None, float("inf")
+        for k, ent in self.map.items():
+            if (ent.fut is not None and not ent.fut.done()) or (ent.ev is not None and not ent.ev.query()):
+                continue
+            sc = ent.freq / (self.clock - ent.last + 1)
+            if sc < bs:
+                best, bs = k, sc
+        if best is None:  # everything busy: wait for the least recently used
+            best = min(self.map, key=lambda k: self.map[k].last)
+            ent = self.map[best]
+            if ent.fut is not None:
+                ent.fut.result()
+            if ent.ev is not None:
+                ent.ev.synchronize()
+        ent = self.map.pop(best)
+        self._promo.discard(best)
+        self.owner.pop(ent.slot, None)
+        return ent.slot
+
+    def acquire(self, st: "ExpertStore", e: int, wait: bool = True, promo: bool = False) -> _Entry:
+        key = (st.uid, e)
+        ent = self.map.get(key)
+        if ent is None:
+            ent = _Entry(self._take())
+            ent.fut = self.ex.submit(self._read, st, e, ent.slot)
+            self.map[key] = ent
+            self.owner[ent.slot] = key
+            if promo:
+                self.promoted += 1
+                self._promo.add(key)
+            else:
+                self.misses += 1
+        elif not promo:
+            if key in self._promo:
+                self._promo.discard(key)
+                self.promoted_used += 1
+            self.hits += 1
+        self.clock += 1
+        ent.freq += 0 if promo else 1
+        ent.last = self.clock
+        if wait and ent.fut is not None:
+            ent.fut.result()
+            ent.fut = None
+        elif ent.fut is not None and ent.fut.done():
+            ent.fut.result()
+            ent.fut = None
+        return ent
+
+    def stats(self) -> str:
+        tot = self.hits + self.misses
+        return (
+            f"host pool: {self.hits} hits, {self.misses} reads ({100.0 * self.hits / max(tot, 1):.1f}% hit rate), "
+            f"{self.promoted} promoted ({self.promoted_used} used), {self.bytes_read / 2**30:.1f} GiB read"
+        )
+
+
+def pool() -> "HostPool | None":
+    return _pool
+
+
+class ExpertStore:
+    """The expert files of one layer, and how to get one expert into a pinned buffer."""
+
+    def __init__(self, f13: FileTensor, f2: FileTensor):
+        global _pool, _uid
+        self.f13, self.f2 = f13, f2
+        self.pad13 = _round_up(f13.rec)
+        slot_bytes = self.pad13 + _round_up(f2.rec)
+        _uid += 1
+        self.uid = _uid
+        if _pool is None:
+            _pool = HostPool(slot_bytes)
+        elif _pool.slot_bytes != slot_bytes:
+            raise RuntimeError("expert store: layers with different expert sizes are not supported yet")
+        self.pool = _pool
+        f13.finalize()
+        f2.finalize()
+
+    def prefetch(self, ids: list[int]) -> None:
+        """Start reading these experts into the pool (no wait)."""
+        for e in ids:
+            self.pool.acquire(self, e, wait=False, promo=True)
+
+    def get(self, e: int) -> tuple[_Entry, torch.Tensor, torch.Tensor]:
+        """The pinned buffers holding expert ``e`` (waits for the read)."""
+        ent = self.pool.acquire(self, e, wait=True)
+        base = ent.slot * self.pool.slot_bytes
+        b = self.pool.buf
+        w13 = b[base : base + self.f13.rec].view(self.f13.dtype).view(self.f13.shape[1:])
+        w2 = b[base + self.pad13 : base + self.pad13 + self.f2.rec].view(self.f2.dtype).view(self.f2.shape[1:])
+        return ent, w13, w2
+
+
+def make_store(w13: torch.Tensor, w2: torch.Tensor) -> ExpertStore | None:
+    """An ExpertStore if both tensors were allocated by ``alloc``, else None."""
+    a, b = _files.get(w13.data_ptr()), _files.get(w2.data_ptr())
+    if a is None or b is None:
+        return None
+    return ExpertStore(a, b)

@@ -133,8 +133,15 @@ class CachedWeightProvider:
             cuda_device = torch.accelerator.current_accelerator()
         else:
             cuda_device = w13_weight.device
-        self._cpu_w13: torch.Tensor = _pinned_cpu_copy(w13_weight)
-        self._cpu_w2: torch.Tensor = _pinned_cpu_copy(w2_weight)
+        from vllm.model_executor.layers.fused_moe import expert_store
+
+        self._store = expert_store.make_store(w13_weight, w2_weight) if expert_store.enabled() else None
+        if self._store is not None:  # NVMe tier: no host mirror of the whole layer; experts are read into a shared pinned pool
+            self._cpu_w13 = None
+            self._cpu_w2 = None
+        else:
+            self._cpu_w13: torch.Tensor = _pinned_cpu_copy(w13_weight)
+            self._cpu_w2: torch.Tensor = _pinned_cpu_copy(w2_weight)
 
         self._buf_w13: torch.Tensor = torch.empty(
             capacity,
@@ -356,8 +363,16 @@ class CachedWeightProvider:
         return self._lru.pop(best_key)[0]
 
     def _copy_expert(self, slot: int, expert_id: int) -> None:
-        self._buf_w13[slot].copy_(self._cpu_w13[expert_id], non_blocking=True)
-        self._buf_w2[slot].copy_(self._cpu_w2[expert_id], non_blocking=True)
+        if self._store is not None:
+            ent, h13, h2 = self._store.get(expert_id)
+            self._buf_w13[slot].copy_(h13, non_blocking=True)
+            self._buf_w2[slot].copy_(h2, non_blocking=True)
+            ev = torch.cuda.Event()
+            ev.record()  # the pool buffer may not be reused before these copies finish
+            ent.ev = ev
+        else:
+            self._buf_w13[slot].copy_(self._cpu_w13[expert_id], non_blocking=True)
+            self._buf_w2[slot].copy_(self._cpu_w2[expert_id], non_blocking=True)
         if self._buf_w13_scale is not None:
             assert self._cpu_w13_scale is not None
             assert self._cpu_w2_scale is not None
@@ -466,6 +481,9 @@ class CachedWeightProvider:
         predicted = self._predict(prev_ids, scores)[: self.capacity]
         if not predicted:
             return
+        if self._store is not None:  # NVMe tier: bring the predicted experts into the pinned pool; the GPU copy happens on demand
+            self._store.prefetch(predicted)
+            return
         protect = set(predicted)
         with torch.cuda.stream(cs):
             if self._use_event is not None:
@@ -519,6 +537,8 @@ class CachedWeightProvider:
         with torch.cuda.stream(cs) if cs is not None else nullcontext():
             if cs is not None and self._use_event is not None:
                 cs.wait_event(self._use_event)  # slots may still be read by the last kernel
+            if self._store is not None:
+                self._store.prefetch([e for e in unique_ids if e not in self._lru])  # reads run in parallel
             for expert_id in unique_ids:
                 if expert_id in self._lru:
                     # Cache hit: update frequency and recency
@@ -568,6 +588,8 @@ class CachedWeightProvider:
                 h, m, 100.0 * h / max(h + m, 1),
                 sum(p.pf_issued for p in _CHAIN), sum(p.pf_used for p in _CHAIN),
             )
+            if self._store is not None:
+                logger.info("Expert store: %s", self._store.pool.stats())
 
         # Expose exactly this group. In the synchronous path this blocks on
         # purpose: the host mirror is rewritten by the next group, so an async

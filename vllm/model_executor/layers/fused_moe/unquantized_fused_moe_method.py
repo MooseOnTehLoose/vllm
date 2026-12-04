@@ -107,7 +107,14 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, CustomOp):
         # override.
         expert_weights_on_cpu = getattr(layer, "_moe_expert_cache_size", 0) > 0
 
+        from vllm.model_executor.layers.fused_moe import expert_store
+
         def _empty_expert_weight(*shape: int) -> torch.Tensor:
+            if expert_weights_on_cpu and expert_store.enabled():
+                # NVMe tier: the experts live in files, RAM only holds a pool (expert_store.py)
+                return expert_store.alloc(
+                    tuple(shape), params_dtype, getattr(layer, "layer_name", "moe").replace("/", "_")
+                )
             if expert_weights_on_cpu:
                 return torch.empty(
                     *shape, dtype=params_dtype, device="cpu"
