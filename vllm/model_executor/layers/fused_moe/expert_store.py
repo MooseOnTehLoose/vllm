@@ -14,6 +14,9 @@ Environment:
     VLLM_MOE_STORE_DIRS      comma separated directories for the expert files, used round robin (put them on different drives)
     VLLM_MOE_STORE_RAM_GIB   size of the pinned pool (default 8)
     VLLM_MOE_STORE_THREADS   reader threads (default 24)
+    VLLM_MOE_STORE_TAG       if set, the files are persistent and named by this tag (one tag per model and revision): a later run with the same
+                             tag finds them complete (marker file written after a layer's files were flushed) and skips writing the experts
+                             while loading, which is most of the load time. Without a tag the files are per process and are not reused.
 """
 
 from __future__ import annotations
@@ -32,6 +35,7 @@ logger = init_logger(__name__)
 _DIRS = [d for d in os.environ.get("VLLM_MOE_STORE_DIRS", "").split(",") if d]
 _RAM_GIB = float(os.environ.get("VLLM_MOE_STORE_RAM_GIB", "8"))
 _THREADS = int(os.environ.get("VLLM_MOE_STORE_THREADS", "24"))
+_TAG = os.environ.get("VLLM_MOE_STORE_TAG", "")
 _ALIGN = 4096
 
 _files: dict[int, "FileTensor"] = {}  # data_ptr of the tensor -> its file
@@ -57,8 +61,15 @@ class FileTensor:
         self.dtype = dtype
         self.rec = math.prod(shape[1:]) * torch.empty((), dtype=dtype).element_size()
         self.nbytes = shape[0] * self.rec
-        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o644)
-        os.ftruncate(fd, self.nbytes)
+        self.complete = False  # True: the file already holds this layer's experts (persistent mode, marker present, size matches)
+        if _TAG and os.path.exists(path + ".ok") and os.path.exists(path) and os.path.getsize(path) == self.nbytes:
+            fd = os.open(path, os.O_RDWR)
+            self.complete = True
+        else:
+            if _TAG and os.path.exists(path + ".ok"):
+                os.remove(path + ".ok")  # stale marker: the file is gone or has another size
+            fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o644)
+            os.ftruncate(fd, self.nbytes)
         self.mm = mmap.mmap(fd, self.nbytes)
         os.close(fd)
         self.tensor = torch.frombuffer(self.mm, dtype=dtype).view(self.shape)
@@ -69,7 +80,8 @@ class FileTensor:
         """After loading: write the pages out, drop them from the page cache, open for direct reads."""
         if self.fd >= 0:
             return
-        self.mm.flush()
+        if not self.complete:
+            self.mm.flush()
         try:
             self.mm.madvise(mmap.MADV_DONTNEED)
         except Exception:  # not fatal: the pages just stay mapped
@@ -82,6 +94,10 @@ class FileTensor:
         if self.direct:
             flags |= os.O_DIRECT
         self.fd = os.open(self.path, flags)
+        if _TAG and not self.complete:
+            with open(self.path + ".ok", "w") as f:  # written last: a crashed load leaves no marker
+                f.write(f"{self.nbytes}\n")
+            self.complete = True
 
 
 def alloc(shape: tuple[int, ...], dtype: torch.dtype, name: str) -> torch.Tensor:
@@ -90,7 +106,8 @@ def alloc(shape: tuple[int, ...], dtype: torch.dtype, name: str) -> torch.Tensor
     d = _DIRS[_counter % len(_DIRS)]
     _counter += 1
     os.makedirs(d, exist_ok=True)
-    ft = FileTensor(os.path.join(d, f"{os.getpid()}-{_counter}-{name}.bin"), shape, dtype)
+    stem = f"{_TAG}-{_counter}-{name}" if _TAG else f"{os.getpid()}-{_counter}-{name}"
+    ft = FileTensor(os.path.join(d, f"{stem}.bin"), shape, dtype)
     _files[ft.tensor.data_ptr()] = ft
     return ft.tensor
 
@@ -242,6 +259,12 @@ class ExpertStore:
 def is_file_backed(t: torch.Tensor) -> bool:
     """True for a tensor made by ``alloc``: loaders must leave it where it is (not move it to the GPU or re-pin it)."""
     return t.numel() > 0 and t.data_ptr() in _files
+
+
+def is_complete(t: torch.Tensor) -> bool:
+    """True if ``t`` is a file-backed expert tensor whose file already holds valid data (persistent mode): the loader may skip writing it."""
+    ft = _files.get(t.data_ptr()) if t.numel() > 0 else None
+    return ft is not None and ft.complete
 
 
 def make_store(w13: torch.Tensor, w2: torch.Tensor) -> ExpertStore | None:

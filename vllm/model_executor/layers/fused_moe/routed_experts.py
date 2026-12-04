@@ -856,6 +856,10 @@ class RoutedExperts(PluggableLayer):
         expert_id: int,
         return_success: bool = False,
     ) -> bool | None:
+        from vllm.model_executor.layers.fused_moe import expert_store
+
+        if expert_store.is_complete(param.data):  # NVMe store files from an earlier run are valid: nothing to write
+            return True if return_success else None
         quant_config_name = self.quant_config and self.quant_config.get_name()
         if quant_config_name == "gpt_oss_mxfp4":
             # (FIXME) for gpt-oss all experts are combined
