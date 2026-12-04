@@ -428,7 +428,7 @@ class CachedWeightProvider:
         np = self._np
         k = self._pred_k or (2 if self._pred_mode == "pregate" else max(len(self._last_unique), 1))
         if self._pred_mode == "pregate":
-            if scores is None:
+            if scores is None or self._pred_k < 0:  # K < 0: compute the scores but issue nothing (isolates the predictor's own cost)
                 return []
             return [int(e) for e in np.argsort(-scores) if scores[e] > 0 and int(e) not in self._lru][:k]
         if self._pred_mode == "last":
