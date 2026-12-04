@@ -215,6 +215,9 @@ class Qwen3MoeSparseMoeBlock(nn.Module):
             is_sequence_parallel=self.is_sequence_parallel,
             is_fused_checkpoint_transposed=is_fused_checkpoint_transposed,
         )
+        from vllm.model_executor.layers.fused_moe.expert_weight_provider import register_pregate_gate
+
+        register_pregate_gate(self.experts, self.gate)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         assert hidden_states.dim() <= 2, (

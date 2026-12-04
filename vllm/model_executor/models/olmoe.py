@@ -102,6 +102,9 @@ class OlmoeMoE(nn.Module):
             tp_size=tp_size,
             prefix=f"{prefix}.experts",
         )
+        from vllm.model_executor.layers.fused_moe.expert_weight_provider import register_pregate_gate
+
+        register_pregate_gate(self.experts, self.gate)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         # NOTE: hidden_states can have either 1D or 2D shape.

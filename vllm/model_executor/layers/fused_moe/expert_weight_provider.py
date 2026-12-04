@@ -18,6 +18,14 @@ _STATS_LOG_INTERVAL = 1000
 # providers of a process are chained in layer order so a layer can prefetch for the next one.
 _COPY_STREAMS: dict = {}
 _CHAIN: list = []
+
+
+def register_pregate_gate(runner, gate) -> None:
+    """Let the expert cache see a layer's router, for the pre-gating predictor (a no-op for anything but a runner with routed experts)."""
+    routed = getattr(runner, "routed_experts", None)
+    if routed is not None:
+        routed._pregate_gate = gate
+
 # Routing trace for offline predictor evaluation (VLLM_MOE_TRACE=<file>, off by default): single-token decode steps only, with the
 # MoE input and the routed experts of every layer, capped at VLLM_MOE_TRACE_STEPS steps per layer.
 import os as _tos
@@ -204,6 +212,8 @@ class CachedWeightProvider:
         self._pred_k = int(_os.environ.get("VLLM_MOE_PREFETCH_K", "0"))
         self._cooc = _np.zeros((num_experts, num_experts), dtype=_np.int32)  # [previous layer expert, this layer expert]
         self._marg = _np.zeros(num_experts, dtype=_np.int64)  # how often this layer used each expert
+        self._gate = None  # this layer's router (set by routed_experts), used by the previous layer to pre-gate
+        self._pg_scores = None  # host scores for the NEXT layer's experts, computed from this layer's input
         self._pred_ctx: list[int] | None = None  # previous layer's experts for the current decode step, set by that layer
         self.pf_issued = 0
         self.pf_used = 0
@@ -383,10 +393,37 @@ class CachedWeightProvider:
             ev.record()
             self._use_event = ev
 
-    def _predict(self, prev_ids: list[int]) -> list[int]:
+    @torch.compiler.disable
+    def compute_pregate(self, hidden: torch.Tensor, top_k: int) -> None:
+        """Apply the next layer's router to this layer's input: the residual stream changes slowly, so its top-k predicts the next layer's.
+
+        Costs one small matmul and one host copy, which the host needs anyway (routing is read back each layer). Scores are the router
+        probabilities of each token's top-k experts, summed over tokens; everything else scores 0.
+        """
+        nxt = self._next
+        self._pg_scores = None
+        if (
+            nxt is None
+            or self is _CHAIN[-1]  # the next layer is layer 0 of the next token: no signal
+            or nxt._gate is None
+            or hidden.shape[0] > self._prefetch_max_tokens
+        ):
+            return
+        w = nxt._gate.weight
+        logits = torch.nn.functional.linear(hidden.to(w.dtype), w).float()
+        probs = torch.softmax(logits, dim=-1)
+        top = logits.topk(min(top_k, logits.shape[-1]), dim=-1).indices
+        mask = torch.zeros_like(probs).scatter_(1, top, 1.0)
+        self._pg_scores = (probs * mask).sum(0).cpu().numpy()
+
+    def _predict(self, prev_ids: list[int], scores=None) -> list[int]:
         """Experts this layer is likely to need next that are not resident, best first."""
         np = self._np
-        k = self._pred_k or max(len(self._last_unique), 1)
+        k = self._pred_k or (2 if self._pred_mode == "pregate" else max(len(self._last_unique), 1))
+        if self._pred_mode == "pregate":
+            if scores is None:
+                return []
+            return [int(e) for e in np.argsort(-scores) if scores[e] > 0 and int(e) not in self._lru][:k]
         if self._pred_mode == "last":
             return [e for e in self._last_unique if e not in self._lru][:k]
         if self._pred_mode == "freq":
@@ -410,7 +447,7 @@ class CachedWeightProvider:
                     break
         return out
 
-    def _prefetch_experts(self, prev_ids: list[int]) -> None:
+    def _prefetch_experts(self, prev_ids: list[int], scores=None) -> None:
         """Queue copies of the experts this layer is predicted to need, while the previous layer computes.
 
         The prediction uses only host state (the previous layer's routing, already known), so no device sync is added.
@@ -419,7 +456,7 @@ class CachedWeightProvider:
         cs = self._copy_stream
         if cs is None:
             return
-        predicted = self._predict(prev_ids)[: self.capacity]
+        predicted = self._predict(prev_ids, scores)[: self.capacity]
         if not predicted:
             return
         protect = set(predicted)
@@ -553,7 +590,7 @@ class CachedWeightProvider:
             and self._next is not None
             and topk_ids.shape[0] <= self._prefetch_max_tokens
         ):
-            self._next._prefetch_experts(self._last_unique)
+            self._next._prefetch_experts(self._last_unique, self._pg_scores)
 
         return ExpertWeightResult(
             w1=self._buf_w13,
@@ -589,6 +626,8 @@ def run_with_expert_cache(
     """
     if _TRACE_PATH and hidden is not None:
         provider.trace(hidden, topk_ids)
+    if provider._prefetch and provider._pred_mode == "pregate" and hidden is not None:
+        provider.compute_pregate(hidden, topk_ids.shape[1])
     if provider._prefetch:
         inner = run
 

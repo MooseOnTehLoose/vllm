@@ -345,6 +345,7 @@ class RoutedExperts(PluggableLayer):
             prefetch=self._moe_expert_cache_prefetch,
         )
         self.expert_weight_provider = provider
+        provider._gate = getattr(self, "_pregate_gate", None)
 
         # Repoint the scale parameters at the cache's slot-indexed buffers.
         # Without this the kernel would index full-length, expert-indexed
