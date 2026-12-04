@@ -213,6 +213,8 @@ class CachedWeightProvider:
         self._cooc = _np.zeros((num_experts, num_experts), dtype=_np.int32)  # [previous layer expert, this layer expert]
         self._marg = _np.zeros(num_experts, dtype=_np.int64)  # how often this layer used each expert
         self._gate = None  # this layer's router (set by routed_experts), used by the previous layer to pre-gate
+        self._pg_buf = None
+        self._pg_event = None
         self._pg_scores = None  # host scores for the NEXT layer's experts, computed from this layer's input
         self._pred_ctx: list[int] | None = None  # previous layer's experts for the current decode step, set by that layer
         self.pf_issued = 0
@@ -410,11 +412,16 @@ class CachedWeightProvider:
         ):
             return
         w = nxt._gate.weight
-        logits = torch.nn.functional.linear(hidden.to(w.dtype), w).float()
-        probs = torch.softmax(logits, dim=-1)
-        top = logits.topk(min(top_k, logits.shape[-1]), dim=-1).indices
-        mask = torch.zeros_like(probs).scatter_(1, top, 1.0)
-        self._pg_scores = (probs * mask).sum(0).cpu().numpy()
+        probs = torch.softmax(torch.nn.functional.linear(hidden.to(w.dtype), w).float(), dim=-1)
+        vals, idx = probs.topk(min(top_k, probs.shape[-1]), dim=-1)
+        score = torch.zeros_like(probs[0]).scatter_add_(0, idx.reshape(-1), vals.reshape(-1))
+        # Enqueued ahead of this layer's routing readback, so the one host wait the cache already does covers it: no extra sync.
+        if self._pg_buf is None:
+            self._pg_buf = torch.empty(score.shape, dtype=torch.float32, pin_memory=True)
+            self._pg_event = torch.cuda.Event()
+        self._pg_buf.copy_(score, non_blocking=True)
+        self._pg_event.record()
+        self._pg_scores = self._pg_buf
 
     def _predict(self, prev_ids: list[int], scores=None) -> list[int]:
         """Experts this layer is likely to need next that are not resident, best first."""
@@ -590,7 +597,11 @@ class CachedWeightProvider:
             and self._next is not None
             and topk_ids.shape[0] <= self._prefetch_max_tokens
         ):
-            self._next._prefetch_experts(self._last_unique, self._pg_scores)
+            pg = None
+            if self._pg_scores is not None:
+                self._pg_event.synchronize()  # already complete: the routing readback above waited behind it
+                pg = self._pg_scores.numpy()
+            self._next._prefetch_experts(self._last_unique, pg)
 
         return ExpertWeightResult(
             w1=self._buf_w13,
