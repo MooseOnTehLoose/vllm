@@ -119,7 +119,7 @@ class FusedMoEModularMethod(FusedMoEMethodBase, CustomOp):
                     ),
                 )
 
-            return run_with_expert_cache(provider, topk_ids, run)
+            return run_with_expert_cache(provider, topk_ids, run, hidden=x)
 
         return self.moe_kernel.apply(
             hidden_states=x,

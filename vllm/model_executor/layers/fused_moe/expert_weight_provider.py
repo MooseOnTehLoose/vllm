@@ -18,6 +18,12 @@ _STATS_LOG_INTERVAL = 1000
 # providers of a process are chained in layer order so a layer can prefetch for the next one.
 _COPY_STREAMS: dict = {}
 _CHAIN: list = []
+# Routing trace for offline predictor evaluation (VLLM_MOE_TRACE=<file>, off by default): single-token decode steps only, with the
+# MoE input and the routed experts of every layer, capped at VLLM_MOE_TRACE_STEPS steps per layer.
+import os as _tos
+_TRACE_PATH = _tos.environ.get("VLLM_MOE_TRACE", "")
+_TRACE_STEPS = int(_tos.environ.get("VLLM_MOE_TRACE_STEPS", "300"))
+_TRACE_FH = None
 
 
 def _copy_stream_for(device: torch.device):
@@ -351,6 +357,25 @@ class CachedWeightProvider:
                 self._cpu_w2_scale[expert_id], non_blocking=True
             )
 
+    def trace(self, x: torch.Tensor, topk_ids: torch.Tensor) -> None:
+        """Append (layer, step, x, topk_ids) for single-token decode steps; a debugging aid, not for production."""
+        global _TRACE_FH
+        if x.shape[0] != 1:
+            return
+        n = getattr(self, "_trace_n", 0)
+        if n >= _TRACE_STEPS:
+            return
+        self._trace_n = n + 1
+        import pickle
+        if _TRACE_FH is None:
+            _TRACE_FH = open(_TRACE_PATH, "ab")
+        layer = _CHAIN.index(self) if self in _CHAIN else -1
+        pickle.dump(
+            (layer, n, x[0].float().cpu().numpy().astype("float16"), topk_ids[0].cpu().numpy().astype("int16")),
+            _TRACE_FH,
+        )
+        _TRACE_FH.flush()
+
     def mark_used(self) -> None:
         """Record that this layer's kernel has been issued; copies into its slots wait for it."""
         if self._prefetch:
@@ -543,6 +568,7 @@ def run_with_expert_cache(
     provider: CachedWeightProvider,
     topk_ids: torch.Tensor,
     run: Callable[[ExpertWeightResult, slice, bool], torch.Tensor],
+    hidden: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Evaluate a MoE forward through the expert cache.
 
@@ -561,6 +587,8 @@ def run_with_expert_cache(
     When everything fits -- the common case for both splits -- ``run`` is
     called exactly once and its result returned untouched.
     """
+    if _TRACE_PATH and hidden is not None:
+        provider.trace(hidden, topk_ids)
     if provider._prefetch:
         inner = run
 
