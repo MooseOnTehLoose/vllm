@@ -188,6 +188,17 @@ class CachedWeightProvider:
         self._last_unique: list[int] = []  # experts this layer used on its last call
         self._prefetched: set[int] = set()  # resident because of a prefetch, not used yet
         self._next = None
+        # Predictor (VLLM_MOE_PREFETCH_PRED = cross | freq | last; K = VLLM_MOE_PREFETCH_K, 0 = as many as the last call used).
+        # cross: co-occurrence of the previous layer's experts with this layer's, learned online from the routing itself.
+        # freq: this layer's most used experts that are not resident.  last: the original (always empty in practice).
+        import os as _os
+        import numpy as _np
+        self._np = _np
+        self._pred_mode = _os.environ.get("VLLM_MOE_PREFETCH_PRED", "cross")
+        self._pred_k = int(_os.environ.get("VLLM_MOE_PREFETCH_K", "0"))
+        self._cooc = _np.zeros((num_experts, num_experts), dtype=_np.int32)  # [previous layer expert, this layer expert]
+        self._marg = _np.zeros(num_experts, dtype=_np.int64)  # how often this layer used each expert
+        self._pred_ctx: list[int] | None = None  # previous layer's experts for the current decode step, set by that layer
         self.pf_issued = 0
         self.pf_used = 0
         if prefetch:
@@ -347,20 +358,46 @@ class CachedWeightProvider:
             ev.record()
             self._use_event = ev
 
-    def _prefetch_experts(self) -> None:
-        """Queue copies of the experts this layer used last time, ahead of its next call.
+    def _predict(self, prev_ids: list[int]) -> list[int]:
+        """Experts this layer is likely to need next that are not resident, best first."""
+        np = self._np
+        k = self._pred_k or max(len(self._last_unique), 1)
+        if self._pred_mode == "last":
+            return [e for e in self._last_unique if e not in self._lru][:k]
+        if self._pred_mode == "freq":
+            score = self._marg.astype(np.float64)
+        else:  # cross
+            score = self._cooc[prev_ids].sum(axis=0).astype(np.float64)
+            tot = score.sum()
+            if tot > 0:
+                score = score / tot + 1e-3 * self._marg / max(self._marg.sum(), 1)  # marginal breaks ties
+            else:
+                score = self._marg.astype(np.float64)
+        order = np.argsort(-score)
+        out = []
+        for e in order:
+            if score[e] <= 0:
+                break
+            e = int(e)
+            if e not in self._lru:
+                out.append(e)
+                if len(out) >= k:
+                    break
+        return out
 
-        Runs on the copy stream while the previous layer computes. Everything it needs is
-        already known on the host: the prediction is the experts this layer used on its last
-        call (the same token position one step earlier), so no extra device sync is added.
+    def _prefetch_experts(self, prev_ids: list[int]) -> None:
+        """Queue copies of the experts this layer is predicted to need, while the previous layer computes.
+
+        The prediction uses only host state (the previous layer's routing, already known), so no device sync is added.
         """
+        self._pred_ctx = prev_ids
         cs = self._copy_stream
-        if cs is None or not self._last_unique:
+        if cs is None:
             return
-        predicted = [e for e in self._last_unique if e not in self._lru][: self.capacity]
+        predicted = self._predict(prev_ids)[: self.capacity]
         if not predicted:
             return
-        protect = set(self._last_unique)
+        protect = set(predicted)
         with torch.cuda.stream(cs):
             if self._use_event is not None:
                 cs.wait_event(self._use_event)  # the kernel that last read these slots
@@ -479,13 +516,19 @@ class CachedWeightProvider:
         else:
             self._mapping.copy_(self._mapping_host)
 
+        if self._prefetch:
+            np = self._np
+            self._marg[unique_ids] += 1
+            if self._pred_ctx is not None:  # learn: previous layer's experts -> this layer's, on decode steps only
+                self._cooc[np.ix_(self._pred_ctx, unique_ids)] += 1
+                self._pred_ctx = None
         self._last_unique = list(unique_ids)
         if (
             cs is not None
             and self._next is not None
             and topk_ids.shape[0] <= self._prefetch_max_tokens
         ):
-            self._next._prefetch_experts()
+            self._next._prefetch_experts(self._last_unique)
 
         return ExpertWeightResult(
             w1=self._buf_w13,
