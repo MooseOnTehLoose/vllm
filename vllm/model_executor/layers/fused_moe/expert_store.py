@@ -240,6 +240,11 @@ class ExpertStore:
         return ent, w13, w2
 
 
+def is_file_backed(t: torch.Tensor) -> bool:
+    """True for a tensor made by ``alloc``: loaders must leave it where it is (not move it to the GPU or re-pin it)."""
+    return t.numel() > 0 and t.data_ptr() in _files
+
+
 def make_store(w13: torch.Tensor, w2: torch.Tensor) -> ExpertStore | None:
     """An ExpertStore if both tensors were allocated by ``alloc``, else None."""
     a, b = _files.get(w13.data_ptr()), _files.get(w2.data_ptr())

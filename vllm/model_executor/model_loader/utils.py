@@ -220,7 +220,11 @@ def device_loading_context(module: torch.nn.Module, target_device: torch.device)
     uva_offloaded_parameters: list[str] = []
 
     # Store which parameters are on CPU and move them to the GPU
+    from vllm.model_executor.layers.fused_moe.expert_store import is_file_backed
+
     for name, p in module.named_parameters():
+        if p.device.type == "cpu" and is_file_backed(p.data):
+            continue  # expert weights kept in NVMe-backed files (expert_store.py): never moved or re-pinned
         if p.device.type == "cpu":
             cpu_params.add(name)
             p.data = p.data.to(target_device)
