@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Literal
 
@@ -12,6 +13,20 @@ from vllm.logger import init_logger
 logger = init_logger(__name__)
 
 _STATS_LOG_INTERVAL = 1000
+
+# --moe-expert-cache-prefetch: one side stream per device carries every expert copy, and the
+# providers of a process are chained in layer order so a layer can prefetch for the next one.
+_COPY_STREAMS: dict = {}
+_CHAIN: list = []
+
+
+def _copy_stream_for(device: torch.device):
+    key = (device.type, device.index)
+    stream = _COPY_STREAMS.get(key)
+    if stream is None:
+        stream = torch.cuda.Stream(device=device)
+        _COPY_STREAMS[key] = stream
+    return stream
 
 
 def _pinned_cpu_copy(src: torch.Tensor) -> torch.Tensor:
@@ -88,6 +103,8 @@ class CachedWeightProvider:
         w13_scale: torch.Tensor | None = None,
         w2_scale: torch.Tensor | None = None,
         split: MoECacheSplit = "token",
+        prefetch: bool = False,
+        prefetch_max_tokens: int = 16,
     ) -> None:
         num_experts = w13_weight.size(0)
 
@@ -160,6 +177,25 @@ class CachedWeightProvider:
         self._mapping_host: torch.Tensor = torch.full(
             (num_experts,), -1, dtype=torch.int32
         ).pin_memory()
+
+        # ---- prefetch state (all inert unless prefetch=True) ----
+        self._prefetch = prefetch
+        self._prefetch_max_tokens = prefetch_max_tokens
+        self._copy_stream = None
+        self._use_event = None  # recorded on the compute stream after this layer's kernel
+        self._map_event = None  # host-visible: the last mapping upload finished reading _mapping_host
+        self._cs_dirty = False  # copies queued on the copy stream the compute stream has not waited for
+        self._last_unique: list[int] = []  # experts this layer used on its last call
+        self._prefetched: set[int] = set()  # resident because of a prefetch, not used yet
+        self._next = None
+        self.pf_issued = 0
+        self.pf_used = 0
+        if prefetch:
+            self._copy_stream = _copy_stream_for(cuda_device)
+            if _CHAIN:
+                _CHAIN[-1]._next = self
+            _CHAIN.append(self)
+            self._next = _CHAIN[0]
 
     @property
     def buf_w13(self) -> torch.Tensor:
@@ -272,6 +308,73 @@ class CachedWeightProvider:
         ]
 
     @torch.compiler.disable
+    def _take_slot(self, protect: set[int]) -> int | None:
+        """A free slot, else the slot of the lowest-score resident expert outside ``protect``."""
+        if self._free_slots:
+            return self._free_slots.pop()
+        best_key = None
+        best_score = float("inf")
+        for k, (s, freq, last) in self._lru.items():
+            if k in protect:
+                continue
+            score = freq / (self._clock - last + 1)
+            if score < best_score:
+                best_score = score
+                best_key = k
+        if best_key is None:
+            return None
+        self._prefetched.discard(best_key)
+        return self._lru.pop(best_key)[0]
+
+    def _copy_expert(self, slot: int, expert_id: int) -> None:
+        self._buf_w13[slot].copy_(self._cpu_w13[expert_id], non_blocking=True)
+        self._buf_w2[slot].copy_(self._cpu_w2[expert_id], non_blocking=True)
+        if self._buf_w13_scale is not None:
+            assert self._cpu_w13_scale is not None
+            assert self._cpu_w2_scale is not None
+            assert self._buf_w2_scale is not None
+            self._buf_w13_scale[slot].copy_(
+                self._cpu_w13_scale[expert_id], non_blocking=True
+            )
+            self._buf_w2_scale[slot].copy_(
+                self._cpu_w2_scale[expert_id], non_blocking=True
+            )
+
+    def mark_used(self) -> None:
+        """Record that this layer's kernel has been issued; copies into its slots wait for it."""
+        if self._prefetch:
+            ev = torch.cuda.Event()
+            ev.record()
+            self._use_event = ev
+
+    def _prefetch_experts(self) -> None:
+        """Queue copies of the experts this layer used last time, ahead of its next call.
+
+        Runs on the copy stream while the previous layer computes. Everything it needs is
+        already known on the host: the prediction is the experts this layer used on its last
+        call (the same token position one step earlier), so no extra device sync is added.
+        """
+        cs = self._copy_stream
+        if cs is None or not self._last_unique:
+            return
+        predicted = [e for e in self._last_unique if e not in self._lru][: self.capacity]
+        if not predicted:
+            return
+        protect = set(self._last_unique)
+        with torch.cuda.stream(cs):
+            if self._use_event is not None:
+                cs.wait_event(self._use_event)  # the kernel that last read these slots
+            for expert_id in predicted:
+                slot = self._take_slot(protect)
+                if slot is None:
+                    break
+                self._copy_expert(slot, expert_id)
+                self._clock += 1
+                self._lru[expert_id] = [slot, 0, self._clock]
+                self._prefetched.add(expert_id)
+                self.pf_issued += 1
+                self._cs_dirty = True
+
     def prepare(
         self, topk_ids: torch.Tensor, unique_ids: list[int] | None = None
     ) -> ExpertWeightResult:
@@ -303,60 +406,43 @@ class CachedWeightProvider:
 
         # Experts requested here must never be evicted to make room for
         # another one in the same call -- their slot would be handed to a
-        # different expert while they are still expected to be resident. A
-        # freshly loaded expert has freq=1, exactly the lowest LFRU score, so
-        # it is the first eviction candidate. The map built at the end reads
-        # every requested expert back out of _lru, so violating this raises
-        # rather than corrupting silently, but it must not happen at all.
+        # different expert while they are still expected to be resident.
         needed = set(unique_ids)
 
-        for expert_id in unique_ids:
-            if expert_id in self._lru:
-                # Cache hit: update frequency and recency
-                self._clock += 1
-                entry = self._lru[expert_id]
-                entry[1] += 1  # freq
-                entry[2] = self._clock  # last access
-                self.hits += 1
-            else:
-                # Cache miss: need to load expert
-                if self._free_slots:
-                    slot = self._free_slots.pop()
+        cs = self._copy_stream
+        with torch.cuda.stream(cs) if cs is not None else nullcontext():
+            if cs is not None and self._use_event is not None:
+                cs.wait_event(self._use_event)  # slots may still be read by the last kernel
+            for expert_id in unique_ids:
+                if expert_id in self._lru:
+                    # Cache hit: update frequency and recency
+                    self._clock += 1
+                    entry = self._lru[expert_id]
+                    entry[1] += 1  # freq
+                    entry[2] = self._clock  # last access
+                    self.hits += 1
+                    if expert_id in self._prefetched:
+                        self._prefetched.discard(expert_id)
+                        self.pf_used += 1
                 else:
-                    # Evict entry with lowest freq/age score
-                    best_key = None
-                    best_score = float("inf")
-                    for k, (s, freq, last) in self._lru.items():
-                        if k in needed:
-                            continue
-                        age = self._clock - last + 1
-                        score = freq / age
-                        if score < best_score:
-                            best_score = score
-                            best_key = k
-                    # len(unique_ids) <= capacity is enforced above, so at least
-                    # one cached expert is outside `needed` whenever the buffer
-                    # is full and a miss remains to be served.
-                    assert best_key is not None
-                    slot = self._lru.pop(best_key)[0]
+                    # Cache miss: need to load expert
+                    slot = self._take_slot(needed)
+                    # len(unique_ids) <= capacity is enforced above, so a slot
+                    # outside `needed` exists whenever a miss remains to be served.
+                    assert slot is not None
+                    self._copy_expert(slot, expert_id)
+                    if cs is not None:
+                        self._cs_dirty = True
+                    self._clock += 1
+                    self._lru[expert_id] = [slot, 1, self._clock]
+                    self.misses += 1
 
-                # Copy expert weights from CPU to GPU slot
-                self._buf_w13[slot].copy_(self._cpu_w13[expert_id], non_blocking=True)
-                self._buf_w2[slot].copy_(self._cpu_w2[expert_id], non_blocking=True)
-                if self._buf_w13_scale is not None:
-                    assert self._cpu_w13_scale is not None
-                    assert self._cpu_w2_scale is not None
-                    assert self._buf_w2_scale is not None
-                    self._buf_w13_scale[slot].copy_(
-                        self._cpu_w13_scale[expert_id], non_blocking=True
-                    )
-                    self._buf_w2_scale[slot].copy_(
-                        self._cpu_w2_scale[expert_id], non_blocking=True
-                    )
-
-                self._clock += 1
-                self._lru[expert_id] = [slot, 1, self._clock]
-                self.misses += 1
+        if cs is not None and self._cs_dirty:
+            # GPU-side wait: the host keeps launching while the copies finish.
+            ev = torch.cuda.Event()
+            ev.record(cs)
+            torch.cuda.current_stream().wait_event(ev)
+            self._cs_dirty = False
 
         self._prepare_calls += 1
         if self._prepare_calls % _STATS_LOG_INTERVAL == 0:
@@ -368,14 +454,38 @@ class CachedWeightProvider:
                     self.misses,
                     100.0 * self.hits / total,
                 )
+        if self._prefetch and _CHAIN and self is _CHAIN[0] and self._prepare_calls % 500 == 0:
+            h = sum(p.hits for p in _CHAIN)
+            m = sum(p.misses for p in _CHAIN)
+            logger.info(
+                "Expert cache (all layers): %d hits, %d misses (%.1f%% hit rate); prefetch issued %d, used %d",
+                h, m, 100.0 * h / max(h + m, 1),
+                sum(p.pf_issued for p in _CHAIN), sum(p.pf_used for p in _CHAIN),
+            )
 
-        # Expose exactly this group. Blocking on purpose: the host mirror is
-        # rewritten by the next group, so an async copy could still be reading
-        # it when that happens.
+        # Expose exactly this group. In the synchronous path this blocks on
+        # purpose: the host mirror is rewritten by the next group, so an async
+        # copy could still be reading it when that happens. With prefetch the
+        # copy is asynchronous and the next rewrite waits for it on an event.
+        if self._map_event is not None:
+            self._map_event.synchronize()
         self._mapping_host.fill_(-1)
         for expert_id in unique_ids:
             self._mapping_host[expert_id] = self._lru[expert_id][0]
-        self._mapping.copy_(self._mapping_host)
+        if self._prefetch:
+            self._mapping.copy_(self._mapping_host, non_blocking=True)
+            self._map_event = torch.cuda.Event()
+            self._map_event.record()
+        else:
+            self._mapping.copy_(self._mapping_host)
+
+        self._last_unique = list(unique_ids)
+        if (
+            cs is not None
+            and self._next is not None
+            and topk_ids.shape[0] <= self._prefetch_max_tokens
+        ):
+            self._next._prefetch_experts()
 
         return ExpertWeightResult(
             w1=self._buf_w13,
@@ -408,6 +518,14 @@ def run_with_expert_cache(
     When everything fits -- the common case for both splits -- ``run`` is
     called exactly once and its result returned untouched.
     """
+    if provider._prefetch:
+        inner = run
+
+        def run(res, rows, include_shared, _inner=inner):  # noqa: F811
+            out = _inner(res, rows, include_shared)
+            provider.mark_used()  # copies into this layer's slots now wait for this kernel
+            return out
+
     if provider.split == "expert":
         groups = provider.plan_expert_groups(topk_ids)
         if len(groups) == 1:

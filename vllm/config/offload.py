@@ -98,6 +98,12 @@ class OffloadConfig:
     moe_expert_cache_size: int = Field(default=0, ge=0)
     """Number of MoE expert weight rows to keep in a GPU cache buffer."""
 
+    moe_expert_cache_prefetch: bool = False
+    """Copy experts for the next layer on a side stream while the current layer computes.
+    A layer predicts the experts it used last time and queues the missing ones when the
+    previous layer is routed, so the copies overlap with compute and with the host.
+    Decode batches only; needs --enforce-eager; requires --moe-expert-cache-size."""
+
     moe_expert_cache_split: MoECacheSplit = "token"
     """How a forward needing more experts than the cache holds is broken up.
     - "token": split the batch by rows. Output matches the uncached path

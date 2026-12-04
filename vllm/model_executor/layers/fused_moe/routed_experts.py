@@ -217,6 +217,7 @@ class RoutedExperts(PluggableLayer):
         offload_config = get_current_vllm_config().offload_config
         self._moe_expert_cache_size = offload_config.moe_expert_cache_size
         self._moe_expert_cache_split = offload_config.moe_expert_cache_split
+        self._moe_expert_cache_prefetch = offload_config.moe_expert_cache_prefetch
         if self._moe_expert_cache_size > 0:
             self._validate_expert_cache_supported()
 
@@ -248,6 +249,8 @@ class RoutedExperts(PluggableLayer):
                 "or sequence parallelism."
             )
         vllm_config = get_current_vllm_config()
+        if self._moe_expert_cache_prefetch and not vllm_config.model_config.enforce_eager:
+            raise ValueError("--moe-expert-cache-prefetch requires --enforce-eager")
         if not vllm_config.model_config.enforce_eager:
             splitting_ops = vllm_config.compilation_config.splitting_ops or []
             if "vllm::moe_forward" not in splitting_ops:
@@ -339,6 +342,7 @@ class RoutedExperts(PluggableLayer):
             w13_scale=w13_scale,
             w2_scale=w2_scale,
             split=self._moe_expert_cache_split,
+            prefetch=self._moe_expert_cache_prefetch,
         )
         self.expert_weight_provider = provider
 
