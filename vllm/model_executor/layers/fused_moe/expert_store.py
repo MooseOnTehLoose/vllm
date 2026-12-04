@@ -166,7 +166,8 @@ class HostPool:
         self.owner.pop(ent.slot, None)
         return ent.slot
 
-    def acquire(self, st: "ExpertStore", e: int, wait: bool = True, promo: bool = False) -> _Entry:
+    def acquire(self, st: "ExpertStore", e: int, wait: bool = True, kind: str = "get") -> _Entry:
+        """kind: "promo" (read ahead of demand), "demand" (the GPU needs it now; start the read, count hit or miss), "get" (collect it)."""
         key = (st.uid, e)
         ent = self.map.get(key)
         if ent is None:
@@ -174,23 +175,21 @@ class HostPool:
             ent.fut = self.ex.submit(self._read, st, e, ent.slot)
             self.map[key] = ent
             self.owner[ent.slot] = key
-            if promo:
+            if kind == "promo":
                 self.promoted += 1
                 self._promo.add(key)
-            else:
+            elif kind == "demand":
                 self.misses += 1
-        elif not promo:
+        elif kind == "demand":
+            self.hits += 1
             if key in self._promo:
                 self._promo.discard(key)
                 self.promoted_used += 1
-            self.hits += 1
         self.clock += 1
-        ent.freq += 0 if promo else 1
+        if kind != "promo":
+            ent.freq += 1
         ent.last = self.clock
-        if wait and ent.fut is not None:
-            ent.fut.result()
-            ent.fut = None
-        elif ent.fut is not None and ent.fut.done():
+        if ent.fut is not None and (wait or ent.fut.done()):
             ent.fut.result()
             ent.fut = None
         return ent
@@ -225,14 +224,14 @@ class ExpertStore:
         f13.finalize()
         f2.finalize()
 
-    def prefetch(self, ids: list[int]) -> None:
-        """Start reading these experts into the pool (no wait)."""
+    def prefetch(self, ids: list[int], demand: bool = False) -> None:
+        """Start reading these experts into the pool (no wait). demand=True: the GPU is about to need them (counted as pool hits or reads)."""
         for e in ids:
-            self.pool.acquire(self, e, wait=False, promo=True)
+            self.pool.acquire(self, e, wait=False, kind="demand" if demand else "promo")
 
     def get(self, e: int) -> tuple[_Entry, torch.Tensor, torch.Tensor]:
         """The pinned buffers holding expert ``e`` (waits for the read)."""
-        ent = self.pool.acquire(self, e, wait=True)
+        ent = self.pool.acquire(self, e, wait=True, kind="get")
         base = ent.slot * self.pool.slot_bytes
         b = self.pool.buf
         w13 = b[base : base + self.f13.rec].view(self.f13.dtype).view(self.f13.shape[1:])

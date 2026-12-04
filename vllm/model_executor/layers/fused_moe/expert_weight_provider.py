@@ -538,7 +538,7 @@ class CachedWeightProvider:
             if cs is not None and self._use_event is not None:
                 cs.wait_event(self._use_event)  # slots may still be read by the last kernel
             if self._store is not None:
-                self._store.prefetch([e for e in unique_ids if e not in self._lru])  # reads run in parallel
+                self._store.prefetch([e for e in unique_ids if e not in self._lru], demand=True)  # reads run in parallel
             for expert_id in unique_ids:
                 if expert_id in self._lru:
                     # Cache hit: update frequency and recency
