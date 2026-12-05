@@ -119,6 +119,7 @@ class CachedWeightProvider:
         split: MoECacheSplit = "token",
         prefetch: bool = False,
         prefetch_max_tokens: int = 16,
+        top_k: int = 0,
     ) -> None:
         num_experts = w13_weight.size(0)
 
@@ -135,7 +136,7 @@ class CachedWeightProvider:
             cuda_device = w13_weight.device
         from vllm.model_executor.layers.fused_moe import expert_store
 
-        self._store = expert_store.make_store(w13_weight, w2_weight) if expert_store.enabled() else None
+        self._store = expert_store.make_store(w13_weight, w2_weight, top_k) if expert_store.enabled() else None
         if self._store is not None:  # NVMe tier: no host mirror of the whole layer; experts are read into a shared pinned pool
             self._cpu_w13 = None
             self._cpu_w2 = None

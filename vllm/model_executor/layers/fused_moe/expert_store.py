@@ -10,11 +10,11 @@ is filled from the files by O_DIRECT reads on a thread pool. Reading an expert t
 Loading: the checkpoint loader writes into file-backed (mmap) tensors, so RAM use during load is bounded by the kernel's write-back, not
 by the model size. ``finalize`` flushes the pages and drops them from the page cache; later reads go straight to the drives.
 
-Environment:
-    VLLM_MOE_STORE_DIRS      comma separated directories for the expert files, used round robin (put them on different drives)
-    VLLM_MOE_STORE_RAM_GIB   size of the pinned pool (default 8)
-    VLLM_MOE_STORE_THREADS   reader threads (default 24)
-    VLLM_MOE_STORE_TAG       if set, the files are persistent and named by this tag (one tag per model and revision): a later run with the same
+Flags (OffloadConfig; each falls back to the environment variable named in brackets when the flag is not given):
+    --moe-expert-store-dirs      [VLLM_MOE_STORE_DIRS] comma separated directories for the expert files, used round robin (put them on different drives)
+    --moe-expert-store-ram-gib   [VLLM_MOE_STORE_RAM_GIB] size of the pinned pool; 0 or unset picks 40% of the memory available to the process
+    --moe-expert-store-threads   [VLLM_MOE_STORE_THREADS] reader threads (default 24)
+    --moe-expert-store-tag       [VLLM_MOE_STORE_TAG] if set, the files are persistent and named by this tag (one tag per model and revision): a later run with the same
                              tag finds them complete (marker file written after a layer's files were flushed) and skips writing the experts
                              while loading, which is most of the load time. Without a tag the files are per process and are not reused.
 """
@@ -32,10 +32,11 @@ from vllm.logger import init_logger
 
 logger = init_logger(__name__)
 
-_DIRS = [d for d in os.environ.get("VLLM_MOE_STORE_DIRS", "").split(",") if d]
-_RAM_GIB = float(os.environ.get("VLLM_MOE_STORE_RAM_GIB", "8"))
-_THREADS = int(os.environ.get("VLLM_MOE_STORE_THREADS", "24"))
-_TAG = os.environ.get("VLLM_MOE_STORE_TAG", "")
+_DIRS: list[str] = []
+_RAM_GIB = 0.0  # 0: auto
+_THREADS = 24
+_TAG = ""
+_AUTO_FRACTION = 0.4
 _ALIGN = 4096
 
 _files: dict[int, "FileTensor"] = {}  # data_ptr of the tensor -> its file
@@ -44,8 +45,44 @@ _uid = 0
 _pool: "HostPool | None" = None
 
 
+def configure(dirs: str = "", ram_gib: float = 0.0, threads: int = 0, tag: str = "") -> None:
+    """Apply the offload config (a flag that is not given falls back to its environment variable). Called before any expert tensor is allocated."""
+    global _DIRS, _RAM_GIB, _THREADS, _TAG
+    env = os.environ.get
+    _DIRS = [d.strip() for d in (dirs or env("VLLM_MOE_STORE_DIRS", "")).split(",") if d.strip()]
+    _RAM_GIB = ram_gib or float(env("VLLM_MOE_STORE_RAM_GIB", "0") or 0)
+    _THREADS = threads or int(env("VLLM_MOE_STORE_THREADS", "24") or 24)
+    _TAG = tag or env("VLLM_MOE_STORE_TAG", "")
+
+
 def enabled() -> bool:
     return bool(_DIRS)
+
+
+def _available_bytes() -> int:
+    """Memory this process may still use: MemAvailable, capped by the cgroup limit (a pod) minus what the cgroup already uses."""
+    avail = 0
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    avail = int(line.split()[1]) * 1024
+                    break
+    except OSError:
+        pass
+    for lim, cur in (("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory.current"),
+                     ("/sys/fs/cgroup/memory/memory.limit_in_bytes", "/sys/fs/cgroup/memory/memory.usage_in_bytes")):
+        try:
+            with open(lim) as f:
+                v = f.read().strip()
+            if v.isdigit() and int(v) < 2**60:
+                with open(cur) as f:
+                    left = int(v) - int(f.read().strip())
+                avail = min(avail, left) if avail else left
+            break
+        except OSError:
+            continue
+    return avail
 
 
 def _round_up(n: int, a: int = _ALIGN) -> int:
@@ -128,7 +165,14 @@ class HostPool:
 
     def __init__(self, slot_bytes: int):
         self.slot_bytes = slot_bytes
-        self.n = max(int(_RAM_GIB * 2**30) // slot_bytes, 8)
+        pool_bytes = int(_RAM_GIB * 2**30)
+        if pool_bytes <= 0:  # auto
+            avail = _available_bytes()
+            pool_bytes = int(avail * _AUTO_FRACTION) if avail else 8 * 2**30
+            logger.info("Expert store: --moe-expert-store-ram-gib not set, using %.1f GiB (%d%% of the %.1f GiB available)",
+                        pool_bytes / 2**30, int(_AUTO_FRACTION * 100), avail / 2**30)
+        self.n = max(pool_bytes // slot_bytes, 8)
+        self.need = 0  # buffers one token needs: layers x top-k (grows as layers register)
         self.buf = torch.empty(self.n * slot_bytes, dtype=torch.uint8, pin_memory=True)
         assert self.buf.data_ptr() % _ALIGN == 0, "pinned pool is not 4 KiB aligned"
         self.np = self.buf.numpy()
@@ -226,7 +270,7 @@ def pool() -> "HostPool | None":
 class ExpertStore:
     """The expert files of one layer, and how to get one expert into a pinned buffer."""
 
-    def __init__(self, f13: FileTensor, f2: FileTensor):
+    def __init__(self, f13: FileTensor, f2: FileTensor, top_k: int = 0):
         global _pool, _uid
         self.f13, self.f2 = f13, f2
         self.pad13 = _round_up(f13.rec)
@@ -238,6 +282,15 @@ class ExpertStore:
         elif _pool.slot_bytes != slot_bytes:
             raise RuntimeError("expert store: layers with different expert sizes are not supported yet")
         self.pool = _pool
+        # One token touches top_k experts in every layer; a pool smaller than that cannot even serve a single token without
+        # evicting experts it still needs, so refuse to start instead of running at a fraction of the speed.
+        _pool.need += top_k
+        if _pool.need > _pool.n:
+            raise RuntimeError(
+                f"expert store: the RAM pool holds {_pool.n} experts ({_pool.n * slot_bytes / 2**30:.1f} GiB) but one token needs "
+                f"{_pool.need} so far ({self.uid} layers x top-k {top_k}, {_pool.need * slot_bytes / 2**30:.1f} GiB). "
+                f"Raise --moe-expert-store-ram-gib to at least {math.ceil(_pool.need * slot_bytes / 2**30 * 1.5)} (one token's working set plus headroom)."
+            )
         f13.finalize()
         f2.finalize()
 
@@ -267,9 +320,9 @@ def is_complete(t: torch.Tensor) -> bool:
     return ft is not None and ft.complete
 
 
-def make_store(w13: torch.Tensor, w2: torch.Tensor) -> ExpertStore | None:
+def make_store(w13: torch.Tensor, w2: torch.Tensor, top_k: int = 0) -> ExpertStore | None:
     """An ExpertStore if both tensors were allocated by ``alloc``, else None."""
     a, b = _files.get(w13.data_ptr()), _files.get(w2.data_ptr())
     if a is None or b is None:
         return None
-    return ExpertStore(a, b)
+    return ExpertStore(a, b, top_k)

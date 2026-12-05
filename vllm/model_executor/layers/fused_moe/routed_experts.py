@@ -220,6 +220,14 @@ class RoutedExperts(PluggableLayer):
         self._moe_expert_cache_prefetch = offload_config.moe_expert_cache_prefetch
         if self._moe_expert_cache_size > 0:
             self._validate_expert_cache_supported()
+            from vllm.model_executor.layers.fused_moe import expert_store
+
+            expert_store.configure(
+                dirs=offload_config.moe_expert_store_dirs,
+                ram_gib=offload_config.moe_expert_store_ram_gib,
+                threads=offload_config.moe_expert_store_threads,
+                tag=offload_config.moe_expert_store_tag,
+            )
 
         self.quant_method.create_weights(layer=self, **moe_quant_params)
 
@@ -343,6 +351,7 @@ class RoutedExperts(PluggableLayer):
             w2_scale=w2_scale,
             split=self._moe_expert_cache_split,
             prefetch=self._moe_expert_cache_prefetch,
+            top_k=self.moe_config.experts_per_token,
         )
         self.expert_weight_provider = provider
         provider._gate = getattr(self, "_pregate_gate", None)

@@ -104,6 +104,25 @@ class OffloadConfig:
     previous layer is routed, so the copies overlap with compute and with the host.
     Decode batches only; needs --enforce-eager; requires --moe-expert-cache-size."""
 
+    moe_expert_store_dirs: str = ""
+    """NVMe tier for the expert cache: comma separated directories that hold the expert files, used
+    round robin (put them on different drives). Empty keeps every expert in pinned RAM. Needs
+    --moe-expert-cache-size. Falls back to the VLLM_MOE_STORE_DIRS environment variable."""
+
+    moe_expert_store_ram_gib: float = Field(default=0.0, ge=0)
+    """Size in GiB of the pinned RAM pool that sits between the expert files and the GPU. 0 picks
+    40% of the memory available to the process. The pool must hold the experts one token uses in
+    every layer (layers x top-k x expert size); start-up fails with the figure if it is smaller.
+    Falls back to VLLM_MOE_STORE_RAM_GIB."""
+
+    moe_expert_store_threads: int = Field(default=0, ge=0)
+    """Reader threads for the expert files. 0 means 24. Falls back to VLLM_MOE_STORE_THREADS."""
+
+    moe_expert_store_tag: str = ""
+    """Name the expert files after this tag (one tag per model and revision) and keep them: a
+    later start with the same tag skips writing the experts while loading. Empty gives per-process
+    files that are not reused. Falls back to VLLM_MOE_STORE_TAG."""
+
     moe_expert_cache_split: MoECacheSplit = "token"
     """How a forward needing more experts than the cache holds is broken up.
     - "token": split the batch by rows. Output matches the uncached path
