@@ -222,7 +222,10 @@ class RoutedExperts(PluggableLayer):
             self._validate_expert_cache_supported()
             from vllm.model_executor.layers.fused_moe import expert_store
 
+            from vllm.distributed import get_pp_group, get_tensor_model_parallel_rank
+
             expert_store.configure(
+                rank=f"t{get_tensor_model_parallel_rank()}p{get_pp_group().rank_in_group}",
                 dirs=offload_config.moe_expert_store_dirs,
                 ram_gib=offload_config.moe_expert_store_ram_gib,
                 threads=offload_config.moe_expert_store_threads,

@@ -36,6 +36,7 @@ _DIRS: list[str] = []
 _RAM_GIB = 0.0  # 0: auto
 _THREADS = 24
 _TAG = ""
+_RANK = ""  # parallel rank, in the file names: every rank of a model holds a different slice and needs its own files
 _AUTO_FRACTION = 0.4
 _ALIGN = 4096
 
@@ -45,14 +46,15 @@ _uid = 0
 _pool: "HostPool | None" = None
 
 
-def configure(dirs: str = "", ram_gib: float = 0.0, threads: int = 0, tag: str = "") -> None:
+def configure(dirs: str = "", ram_gib: float = 0.0, threads: int = 0, tag: str = "", rank: str = "") -> None:
     """Apply the offload config (a flag that is not given falls back to its environment variable). Called before any expert tensor is allocated."""
-    global _DIRS, _RAM_GIB, _THREADS, _TAG
+    global _DIRS, _RAM_GIB, _THREADS, _TAG, _RANK
     env = os.environ.get
     _DIRS = [d.strip() for d in (dirs or env("VLLM_MOE_STORE_DIRS", "")).split(",") if d.strip()]
     _RAM_GIB = ram_gib or float(env("VLLM_MOE_STORE_RAM_GIB", "0") or 0)
     _THREADS = threads or int(env("VLLM_MOE_STORE_THREADS", "24") or 24)
     _TAG = tag or env("VLLM_MOE_STORE_TAG", "")
+    _RANK = rank
 
 
 def enabled() -> bool:
@@ -143,7 +145,8 @@ def alloc(shape: tuple[int, ...], dtype: torch.dtype, name: str) -> torch.Tensor
     d = _DIRS[_counter % len(_DIRS)]
     _counter += 1
     os.makedirs(d, exist_ok=True)
-    stem = f"{_TAG}-{_counter}-{name}" if _TAG else f"{os.getpid()}-{_counter}-{name}"
+    r = f"-{_RANK}" if _RANK else ""
+    stem = f"{_TAG}{r}-{_counter}-{name}" if _TAG else f"{os.getpid()}-{_counter}-{name}"
     ft = FileTensor(os.path.join(d, f"{stem}.bin"), shape, dtype)
     _files[ft.tensor.data_ptr()] = ft
     return ft.tensor
