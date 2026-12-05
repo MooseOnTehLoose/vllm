@@ -210,13 +210,13 @@ class CachedWeightProvider:
         self._last_unique: list[int] = []  # experts this layer used on its last call
         self._prefetched: set[int] = set()  # resident because of a prefetch, not used yet
         self._next = None
-        # Predictor (VLLM_MOE_PREFETCH_PRED = cross | freq | last; K = VLLM_MOE_PREFETCH_K, 0 = as many as the last call used).
+        # Predictor (VLLM_MOE_PREFETCH_PRED = last (default: issues nothing, only the side stream helps) | cross | freq | pregate; the others issued mostly unused copies in tests; K = VLLM_MOE_PREFETCH_K, 0 = as many as the last call used).
         # cross: co-occurrence of the previous layer's experts with this layer's, learned online from the routing itself.
         # freq: this layer's most used experts that are not resident.  last: the original (always empty in practice).
         import os as _os
         import numpy as _np
         self._np = _np
-        self._pred_mode = _os.environ.get("VLLM_MOE_PREFETCH_PRED", "cross")
+        self._pred_mode = _os.environ.get("VLLM_MOE_PREFETCH_PRED", "last")
         self._pred_k = int(_os.environ.get("VLLM_MOE_PREFETCH_K", "0"))
         self._cooc = _np.zeros((num_experts, num_experts), dtype=_np.int32)  # [previous layer expert, this layer expert]
         self._marg = _np.zeros(num_experts, dtype=_np.int64)  # how often this layer used each expert

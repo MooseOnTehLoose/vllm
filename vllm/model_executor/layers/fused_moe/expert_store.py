@@ -36,6 +36,11 @@ _DIRS: list[str] = []
 _RAM_GIB = 0.0  # 0: auto
 _THREADS = 24
 _TAG = ""
+_RANKS = 1  # processes on this node that share the host RAM (TP x PP)
+_LAYERS = 0  # estimated MoE layers on this rank, for the start-up pool check
+_TOPK = 0
+_AVAIL = 0  # memory available when the store was configured, before any pool exists
+_first_recs: list[int] = []
 _RANK = ""  # parallel rank, in the file names: every rank of a model holds a different slice and needs its own files
 _AUTO_FRACTION = 0.4
 _ALIGN = 4096
@@ -46,19 +51,44 @@ _uid = 0
 _pool: "HostPool | None" = None
 
 
-def configure(dirs: str = "", ram_gib: float = 0.0, threads: int = 0, tag: str = "", rank: str = "") -> None:
+def configure(dirs: str = "", ram_gib: float = 0.0, threads: int = 0, tag: str = "", rank: str = "",
+              ranks: int = 1, layers: int = 0, top_k: int = 0) -> None:
     """Apply the offload config (a flag that is not given falls back to its environment variable). Called before any expert tensor is allocated."""
-    global _DIRS, _RAM_GIB, _THREADS, _TAG, _RANK
+    global _DIRS, _RAM_GIB, _THREADS, _TAG, _RANK, _RANKS, _LAYERS, _TOPK, _AVAIL
     env = os.environ.get
     _DIRS = [d.strip() for d in (dirs or env("VLLM_MOE_STORE_DIRS", "")).split(",") if d.strip()]
     _RAM_GIB = ram_gib or float(env("VLLM_MOE_STORE_RAM_GIB", "0") or 0)
     _THREADS = threads or int(env("VLLM_MOE_STORE_THREADS", "24") or 24)
     _TAG = tag or env("VLLM_MOE_STORE_TAG", "")
     _RANK = rank
+    _RANKS, _LAYERS, _TOPK = max(ranks, 1), layers, top_k
+    if _DIRS and not _AVAIL:
+        _AVAIL = _available_bytes()  # once, before any rank has allocated its pool
 
 
 def enabled() -> bool:
     return bool(_DIRS)
+
+
+def _pool_bytes() -> int:
+    """Pinned pool size: the flag, else 40% of the memory available at start-up shared between the ranks on this node."""
+    if _RAM_GIB > 0:
+        return int(_RAM_GIB * 2**30)
+    return int(_AVAIL * _AUTO_FRACTION / _RANKS) if _AVAIL else 8 * 2**30
+
+
+def _early_check(rec13: int, rec2: int) -> None:
+    """Called when the first layer's two tensors exist: fail before loading if the pool cannot hold one token's experts."""
+    if not (_LAYERS and _TOPK):
+        return
+    slot = _round_up(rec13) + _round_up(rec2)
+    have, need = _pool_bytes() // slot, _LAYERS * _TOPK
+    if need > have:
+        raise RuntimeError(
+            f"expert store: the RAM pool would hold {have} experts ({have * slot / 2**30:.1f} GiB) but one token needs about {need} "
+            f"({_LAYERS} MoE layers x top-k {_TOPK}, {need * slot / 2**30:.1f} GiB). Raise --moe-expert-store-ram-gib to at least "
+            f"{math.ceil(need * slot / 2**30 * 1.5)} (one token's working set plus headroom){'' if _RAM_GIB else ' or free memory: the size was chosen automatically'}."
+        )
 
 
 def _available_bytes() -> int:
@@ -149,6 +179,10 @@ def alloc(shape: tuple[int, ...], dtype: torch.dtype, name: str) -> torch.Tensor
     stem = f"{_TAG}{r}-{_counter}-{name}" if _TAG else f"{os.getpid()}-{_counter}-{name}"
     ft = FileTensor(os.path.join(d, f"{stem}.bin"), shape, dtype)
     _files[ft.tensor.data_ptr()] = ft
+    if len(_first_recs) < 2:
+        _first_recs.append(ft.rec)
+        if len(_first_recs) == 2:
+            _early_check(*_first_recs)
     return ft.tensor
 
 
@@ -168,12 +202,10 @@ class HostPool:
 
     def __init__(self, slot_bytes: int):
         self.slot_bytes = slot_bytes
-        pool_bytes = int(_RAM_GIB * 2**30)
-        if pool_bytes <= 0:  # auto
-            avail = _available_bytes()
-            pool_bytes = int(avail * _AUTO_FRACTION) if avail else 8 * 2**30
-            logger.info("Expert store: --moe-expert-store-ram-gib not set, using %.1f GiB (%d%% of the %.1f GiB available)",
-                        pool_bytes / 2**30, int(_AUTO_FRACTION * 100), avail / 2**30)
+        pool_bytes = _pool_bytes()
+        if _RAM_GIB <= 0:
+            logger.info("Expert store: --moe-expert-store-ram-gib not set, using %.1f GiB (%d%% of the %.1f GiB available at start, shared by %d rank(s))",
+                        pool_bytes / 2**30, int(_AUTO_FRACTION * 100), _AVAIL / 2**30, _RANKS)
         self.n = max(pool_bytes // slot_bytes, 8)
         self.need = 0  # buffers one token needs: layers x top-k (grows as layers register)
         self.buf = torch.empty(self.n * slot_bytes, dtype=torch.uint8, pin_memory=True)

@@ -224,7 +224,18 @@ class RoutedExperts(PluggableLayer):
 
             from vllm.distributed import get_pp_group, get_tensor_model_parallel_rank
 
+            vc = get_current_vllm_config()
+            hf = vc.model_config.hf_text_config
+            n_total = int(getattr(hf, "num_hidden_layers", 0) or 0)
+            dense = set(getattr(hf, "mlp_only_layers", None) or [])
+            step = int(getattr(hf, "decoder_sparse_step", 1) or 1)
+            moe_total = sum(1 for i in range(n_total) if i not in dense and (i + 1) % step == 0) if n_total else 0
+            n_rank = vc.model_config.get_num_layers(vc.parallel_config)
+            layers_est = -(-moe_total * n_rank // n_total) if n_total else 0
             expert_store.configure(
+                ranks=vc.parallel_config.world_size,
+                layers=layers_est,
+                top_k=self.moe_config.experts_per_token,
                 rank=f"t{get_tensor_model_parallel_rank()}p{get_pp_group().rank_in_group}",
                 dirs=offload_config.moe_expert_store_dirs,
                 ram_gib=offload_config.moe_expert_store_ram_gib,
