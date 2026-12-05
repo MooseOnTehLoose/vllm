@@ -60,8 +60,8 @@ def configure(dirs: str = "", ram_gib: float = 0.0, threads: int = 0, tag: str =
     _RAM_GIB = ram_gib or float(env("VLLM_MOE_STORE_RAM_GIB", "0") or 0)
     _THREADS = threads or int(env("VLLM_MOE_STORE_THREADS", "24") or 24)
     _TAG = tag or env("VLLM_MOE_STORE_TAG", "")
-    _RANK = rank
     _RANKS, _LAYERS, _TOPK = max(ranks, 1), layers, top_k
+    _RANK = rank if _RANKS > 1 else ""  # one process: keep the plain file names, so files from earlier runs and backups still match
     if _DIRS and not _AVAIL:
         _AVAIL = _available_bytes()  # once, before any rank has allocated its pool
 
