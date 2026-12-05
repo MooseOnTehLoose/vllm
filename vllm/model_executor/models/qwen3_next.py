@@ -243,6 +243,9 @@ class Qwen3NextSparseMoeBlock(nn.Module):
             if self.shared_expert is None
             else None,
         )
+        from vllm.model_executor.layers.fused_moe.expert_weight_provider import register_pregate_gate
+
+        register_pregate_gate(self.experts, self.gate)
 
     def forward(
         self,
