@@ -522,6 +522,11 @@ class CachedWeightProvider:
         """
         if unique_ids is None:
             unique_ids = topk_ids.unique().tolist()
+        # A negative id means "no expert" (padding or a dummy forward). It has
+        # no weights to load; indexing with it would read the last expert (RAM
+        # tier) or a negative file offset (NVMe tier).
+        if unique_ids and unique_ids[0] < 0:
+            unique_ids = [e for e in unique_ids if e >= 0]
         if len(unique_ids) > self.capacity:
             raise RuntimeError(
                 f"CachedWeightProvider: {len(unique_ids)} unique experts "
