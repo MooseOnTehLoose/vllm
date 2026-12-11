@@ -43,6 +43,28 @@ def _copy_stream_for(device: torch.device):
     return stream
 
 
+_FP8_MAX = 448.0
+_LQ_STAGE: dict = {}  # shared (fp8 staging, bf16 scratch) pairs for link compression, per (device, shape, dtype)
+
+
+def _quantize_rows_fp8(w: torch.Tensor, device) -> tuple[torch.Tensor, torch.Tensor]:
+    """Per-row (output channel) fp8 quantization of an ``[E, R, C]`` expert tensor.
+
+    Returns a pinned host fp8 tensor and the row scales, ``[E, R, 1]`` in the
+    weight dtype, resident on ``device``. Scales are rounded to the weight dtype
+    before quantizing so the dequantize multiply is exactly what was divided by.
+    """
+    E, R, C = w.shape
+    q = torch.empty((E, R, C), dtype=torch.float8_e4m3fn, device="cpu", pin_memory=True)
+    sc = torch.empty((E, R, 1), dtype=w.dtype, device=device)
+    for e in range(E):
+        x = w[e].to(device=device, dtype=torch.float32)
+        s = (x.abs().amax(dim=1, keepdim=True) / _FP8_MAX).clamp_min(1e-12).to(w.dtype)
+        q[e].copy_(torch.clamp(x / s.float(), -_FP8_MAX, _FP8_MAX).to(torch.float8_e4m3fn))
+        sc[e] = s
+    return q, sc
+
+
 def _pinned_cpu_copy(src: torch.Tensor) -> torch.Tensor:
     """Pinned CPU copy of *src* with exactly one cross-device transfer.
 
@@ -137,12 +159,44 @@ class CachedWeightProvider:
         from vllm.model_executor.layers.fused_moe import expert_store
 
         self._store = expert_store.make_store(w13_weight, w2_weight, top_k) if expert_store.enabled() else None
-        if self._store is not None:  # NVMe tier: no host mirror of the whole layer; experts are read into a shared pinned pool
+        # Link compression (opt-in, lossy): the host mirror holds fp8 weights with
+        # per-row scales, so each miss moves half the bytes over PCIe; the scales stay
+        # on the GPU and the slot is dequantized into the usual bf16/fp16 buffer.
+        self._lq = (
+            _tos.environ.get("VLLM_MOE_CACHE_LINK_FP8", "0") == "1"
+            and self._store is None
+            and w13_scale is None
+            and w13_weight.dtype in (torch.bfloat16, torch.float16)
+        )
+        if self._lq or self._store is not None:  # NVMe tier: no host mirror of the whole layer; experts are read into a shared pinned pool
             self._cpu_w13 = None
             self._cpu_w2 = None
         else:
             self._cpu_w13: torch.Tensor = _pinned_cpu_copy(w13_weight)
             self._cpu_w2: torch.Tensor = _pinned_cpu_copy(w2_weight)
+
+        if self._lq:
+            self._q13, self._s13 = _quantize_rows_fp8(w13_weight, cuda_device)
+            self._q2, self._s2 = _quantize_rows_fp8(w2_weight, cuda_device)
+            for w in (w13_weight, w2_weight):
+                key = (str(cuda_device), tuple(w.shape[1:]), w.dtype)
+                if key not in _LQ_STAGE:
+                    _LQ_STAGE[key] = (
+                        torch.empty(w.shape[1:], dtype=torch.float8_e4m3fn, device=cuda_device),
+                        torch.empty(w.shape[1:], dtype=w.dtype, device=cuda_device),
+                    )
+            if not getattr(CachedWeightProvider, "_lq_logged", False):
+                CachedWeightProvider._lq_logged = True
+                ref = w13_weight[0].to(cuda_device, torch.float32)
+                deq = self._q13[0].to(cuda_device).to(torch.float32) * self._s13[0].float()
+                logger.info(
+                    "Expert cache link compression: fp8 host mirror active (%.2f GiB pinned/layer-w13+w2 x layers); "
+                    "expert 0 w13 relative error %.4f",
+                    (self._q13.numel() + self._q2.numel()) / 2**30,
+                    ((ref - deq).norm() / ref.norm()).item(),
+                )
+            self._st13 = _LQ_STAGE[(str(cuda_device), tuple(w13_weight.shape[1:]), w13_weight.dtype)]
+            self._st2 = _LQ_STAGE[(str(cuda_device), tuple(w2_weight.shape[1:]), w2_weight.dtype)]
 
         self._buf_w13: torch.Tensor = torch.empty(
             capacity,
@@ -382,6 +436,14 @@ class CachedWeightProvider:
             ev = torch.cuda.Event()
             ev.record()  # the pool buffer may not be reused before these copies finish
             ent.ev = ev
+        elif self._lq:
+            for q, sc, (stage, tmp), buf in (
+                (self._q13, self._s13, self._st13, self._buf_w13),
+                (self._q2, self._s2, self._st2, self._buf_w2),
+            ):
+                stage.copy_(q[expert_id], non_blocking=True)
+                tmp.copy_(stage)
+                torch.mul(tmp, sc[expert_id], out=buf[slot])
         else:
             self._buf_w13[slot].copy_(self._cpu_w13[expert_id], non_blocking=True)
             self._buf_w2[slot].copy_(self._cpu_w2[expert_id], non_blocking=True)
