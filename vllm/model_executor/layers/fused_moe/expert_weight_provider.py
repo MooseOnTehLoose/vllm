@@ -205,6 +205,7 @@ class CachedWeightProvider:
         self._prefetch_max_tokens = prefetch_max_tokens
         self._copy_stream = None
         self._use_event = None  # recorded on the compute stream after this layer's kernel
+        self._mapping_host_np = self._mapping_host.numpy()
         self._map_event = None  # host-visible: the last mapping upload finished reading _mapping_host
         self._cs_dirty = False  # copies queued on the copy stream the compute stream has not waited for
         self._last_unique: list[int] = []  # experts this layer used on its last call
@@ -287,11 +288,18 @@ class CachedWeightProvider:
 
         # The common case only needs the distinct ids, which the device can
         # reduce far more cheaply than transferring every row.
-        unique = topk_ids.unique()
-        if unique.numel() <= self.capacity:
-            return [(slice(0, num_rows), unique.tolist())]
-
-        rows = topk_ids.tolist()
+        if topk_ids.numel() <= 64:
+            # Decode-sized: one device-to-host copy of the ids, deduplicated on
+            # the host. Skips the device-side sort that unique() launches.
+            rows = topk_ids.tolist()
+            flat = sorted({e for r in rows for e in r})
+            if len(flat) <= self.capacity:
+                return [(slice(0, num_rows), flat)]
+        else:
+            unique = topk_ids.unique()
+            if unique.numel() <= self.capacity:
+                return [(slice(0, num_rows), unique.tolist())]
+            rows = topk_ids.tolist()
         chunks: list[tuple[slice, list[int]]] = []
         start = 0
         seen: set[int] = set()
@@ -602,15 +610,18 @@ class CachedWeightProvider:
         # wait on that copy's event before rewriting it.
         if self._map_event is not None:
             self._map_event.synchronize()
-        self._mapping_host.fill_(-1)
+        mh = self._mapping_host_np
+        mh.fill(-1)  # numpy view of the pinned mirror: a torch setitem per expert costs ~10 us of host time each
+        lru = self._lru
         for expert_id in unique_ids:
-            self._mapping_host[expert_id] = self._lru[expert_id][0]
+            mh[expert_id] = lru[expert_id][0]
         # Upload without blocking the host, with or without prefetch: a
         # synchronous copy stalls the stream once per layer per step. The
         # event orders the next rewrite of the pinned mirror after this read.
         self._mapping.copy_(self._mapping_host, non_blocking=True)
-        self._map_event = torch.cuda.Event()
-        self._map_event.record()
+        if self._map_event is None:
+            self._map_event = torch.cuda.Event()
+        self._map_event.record()  # re-recorded in place; the next rewrite synchronized on the previous record
 
         if self._prefetch:
             np = self._np
