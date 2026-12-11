@@ -97,15 +97,21 @@ class FusedMoEModularMethod(FusedMoEMethodBase, CustomOp):
         if provider is not None:
 
             def run(
-                result: ExpertWeightResult, rows: slice, include_shared: bool
+                result: ExpertWeightResult,
+                rows: slice,
+                include_shared: bool,
+                override: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
             ) -> torch.Tensor:
                 assert self.moe_kernel is not None
+                # ``override`` swaps in the (x, weights, ids) the expert cache's
+                # captured graph reads from; the weights and map are the same.
+                x_, tw_, ti_ = override if override is not None else (x, topk_weights, topk_ids)
                 return self.moe_kernel.apply(
-                    hidden_states=x[rows],
+                    hidden_states=x_[rows],
                     w1=result.w1,
                     w2=result.w2,
-                    topk_weights=topk_weights[rows],
-                    topk_ids=topk_ids[rows],
+                    topk_weights=tw_[rows],
+                    topk_ids=ti_[rows],
                     activation=layer.activation,
                     global_num_experts=layer.global_num_experts,
                     apply_router_weight_on_input=(layer.apply_router_weight_on_input),
@@ -119,7 +125,13 @@ class FusedMoEModularMethod(FusedMoEMethodBase, CustomOp):
                     ),
                 )
 
-            return run_with_expert_cache(provider, topk_ids, run, hidden=x)
+            return run_with_expert_cache(
+                provider,
+                topk_ids,
+                run,
+                hidden=x,
+                graph_inputs=(x, topk_weights) if shared_experts is None else None,
+            )
 
         return self.moe_kernel.apply(
             hidden_states=x,

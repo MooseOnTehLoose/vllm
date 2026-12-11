@@ -206,6 +206,9 @@ class CachedWeightProvider:
         self._copy_stream = None
         self._use_event = None  # recorded on the compute stream after this layer's kernel
         self._mapping_host_np = self._mapping_host.numpy()
+        self._cgraph = _tos.environ.get("VLLM_MOE_CACHE_GRAPH", "0") == "1"  # per-layer kernel graphs, decode-sized batches
+        self._cgraph_max = int(_tos.environ.get("VLLM_MOE_CACHE_GRAPH_MAX", "8"))
+        self._cg: dict = {}
         self._map_event = None  # host-visible: the last mapping upload finished reading _mapping_host
         self._cs_dirty = False  # copies queued on the copy stream the compute stream has not waited for
         self._last_unique: list[int] = []  # experts this layer used on its last call
@@ -508,6 +511,37 @@ class CachedWeightProvider:
                 self.pf_issued += 1
                 self._cs_dirty = True
 
+    @torch.compiler.disable
+    def run_graphed(self, run, res, x, topk_weights, topk_ids):
+        """Run the expert kernels through a CUDA graph private to this layer.
+
+        The weights buffer and expert map live at fixed addresses and only their
+        contents change between steps, so the launch sequence of one decode-sized
+        forward can be recorded once per batch size and replayed: the ~0.4 ms of
+        host time per layer that launching the Triton kernels costs is replaced
+        by three small input copies and one replay. First call at a size runs
+        eagerly (compiles, warms); the second records; later calls replay.
+        """
+        n = x.shape[0]
+        st = self._cg.get(n)
+        if st is None:
+            self._cg[n] = 0
+            return run(res, _ALL_ROWS, True)
+        if st == 0:
+            sx, stw, sti = x.clone(), topk_weights.clone(), topk_ids.clone()
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g):
+                out = run(res, _ALL_ROWS, True, (sx, stw, sti))
+            self._cg[n] = (g, sx, stw, sti, out)
+            g.replay()
+            return out
+        g, sx, stw, sti, out = st
+        sx.copy_(x)
+        stw.copy_(topk_weights)
+        sti.copy_(topk_ids)
+        g.replay()
+        return out
+
     def prepare(
         self, topk_ids: torch.Tensor, unique_ids: list[int] | None = None
     ) -> ExpertWeightResult:
@@ -655,6 +689,7 @@ def run_with_expert_cache(
     topk_ids: torch.Tensor,
     run: Callable[[ExpertWeightResult, slice, bool], torch.Tensor],
     hidden: torch.Tensor | None = None,
+    graph_inputs: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor:
     """Evaluate a MoE forward through the expert cache.
 
@@ -706,7 +741,10 @@ def run_with_expert_cache(
     plan = provider.plan_chunks(topk_ids)
     if len(plan) == 1:
         rows, unique_ids = plan[0]
-        return run(provider.prepare(topk_ids, unique_ids), rows, True)
+        res = provider.prepare(topk_ids, unique_ids)
+        if provider._cgraph and graph_inputs is not None and not provider._prefetch and topk_ids.shape[0] <= provider._cgraph_max:
+            return provider.run_graphed(run, res, graph_inputs[0], graph_inputs[1], topk_ids)
+        return run(res, rows, True)
     return torch.cat(
         [
             run(provider.prepare(topk_ids[rows], unique_ids), rows, True)
