@@ -592,21 +592,20 @@ class CachedWeightProvider:
             if self._store is not None:
                 logger.info("Expert store: %s", self._store.pool.stats())
 
-        # Expose exactly this group. In the synchronous path this blocks on
-        # purpose: the host mirror is rewritten by the next group, so an async
-        # copy could still be reading it when that happens. With prefetch the
-        # copy is asynchronous and the next rewrite waits for it on an event.
+        # Expose exactly this group. The upload below is asynchronous, so the
+        # pinned host mirror may still be read by the previous group's copy:
+        # wait on that copy's event before rewriting it.
         if self._map_event is not None:
             self._map_event.synchronize()
         self._mapping_host.fill_(-1)
         for expert_id in unique_ids:
             self._mapping_host[expert_id] = self._lru[expert_id][0]
-        if self._prefetch:
-            self._mapping.copy_(self._mapping_host, non_blocking=True)
-            self._map_event = torch.cuda.Event()
-            self._map_event.record()
-        else:
-            self._mapping.copy_(self._mapping_host)
+        # Upload without blocking the host, with or without prefetch: a
+        # synchronous copy stalls the stream once per layer per step. The
+        # event orders the next rewrite of the pinned mirror after this read.
+        self._mapping.copy_(self._mapping_host, non_blocking=True)
+        self._map_event = torch.cuda.Event()
+        self._map_event.record()
 
         if self._prefetch:
             np = self._np
