@@ -190,6 +190,36 @@ def _fp8_mode() -> bool:
     return os.environ.get("VLLM_MOE_CACHE_LINK_FP8", "0") == "1"
 
 
+def _int8_mode() -> bool:
+    return os.environ.get("VLLM_MOE_CACHE_INT8", "0") == "1"
+
+
+def _int8_copy(ft: "FileTensor") -> tuple["FileTensor", torch.Tensor]:
+    """int8 (symmetric, per-output-row scale) twin of a bf16/fp16 expert file; scales [E, R] in the weight dtype on the GPU.
+
+    The GPU slots hold int8 directly and the kernel runs its int8 weight-only path, so reads, PCIe copies and VRAM all
+    halve and nothing is dequantized. Persistent with the tag like the original (about 0.9% relative weight error).
+    """
+    path = ft.path[:-4] + "-i8.bin"
+    fq = FileTensor(path, tuple(ft.shape), torch.int8)
+    spath = path + ".scale"
+    if fq.complete and os.path.exists(spath):
+        sc = torch.load(spath)
+    else:
+        fq.complete = False
+        E, R, C = ft.shape
+        sc = torch.empty((E, R), dtype=ft.dtype)
+        dev = torch.device("cuda")
+        for e in range(E):
+            x = ft.tensor[e].to(dev, torch.float32)
+            sce = (x.abs().amax(dim=1) / 127.0).clamp_min(1e-12).to(ft.dtype)
+            q = torch.clamp(torch.round(x / sce.float()[:, None]), -127, 127).to(torch.int8)
+            fq.tensor[e].copy_(q.cpu())
+            sc[e] = sce.cpu()
+        torch.save(sc, spath)
+    return fq, sc.to("cuda")
+
+
 def _quantized_copy(ft: "FileTensor") -> tuple["FileTensor", torch.Tensor]:
     """fp8 (e4m3, per-row scale) twin of a bf16/fp16 expert file, and its scales on the GPU.
 
@@ -340,10 +370,13 @@ class ExpertStore:
         global _pool, _uid
         self.sc13: torch.Tensor | None = None  # fp8 mode: row scales of the fp8 twin files, on the GPU
         self.sc2: torch.Tensor | None = None
-        if _fp8_mode() and f13.dtype in (torch.bfloat16, torch.float16):
+        self.i8 = False  # the twin files are int8 (VLLM_MOE_CACHE_INT8): slots take them as they are
+        if (_fp8_mode() or _int8_mode()) and f13.dtype in (torch.bfloat16, torch.float16):
             orig13, orig2 = f13, f2
-            f13, self.sc13 = _quantized_copy(orig13)
-            f2, self.sc2 = _quantized_copy(orig2)
+            self.i8 = _int8_mode()
+            conv = _int8_copy if self.i8 else _quantized_copy
+            f13, self.sc13 = conv(orig13)
+            f2, self.sc2 = conv(orig2)
             orig13.finalize()  # the full-precision files are only read to build the twins
             orig2.finalize()
         self.f13, self.f2 = f13, f2

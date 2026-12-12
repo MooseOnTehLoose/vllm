@@ -190,11 +190,17 @@ class CachedWeightProvider:
         # and a miss moves half the bytes with no dequantize step.
         self._i8 = (
             _tos.environ.get("VLLM_MOE_CACHE_INT8", "0") == "1"
-            and self._store is None
+            and (self._store is None or getattr(self._store, "i8", False))
             and w13_scale is None
             and w13_weight.dtype in (torch.bfloat16, torch.float16)
         )
-        if self._i8:
+        if self._i8 and self._store is not None:
+            self._lq = False
+            self._is13, self._is2 = self._store.sc13, self._store.sc2
+            if not getattr(CachedWeightProvider, "_i8_logged", False):
+                CachedWeightProvider._i8_logged = True
+                logger.info("Expert cache: int8-resident slots active; NVMe tier reads int8 twin files")
+        elif self._i8:
             self._lq = False
             self._i13, self._is13 = _quantize_rows_int8(w13_weight, cuda_device)
             self._i2, self._is2 = _quantize_rows_int8(w2_weight, cuda_device)
@@ -210,7 +216,7 @@ class CachedWeightProvider:
             self._cpu_w13: torch.Tensor = _pinned_cpu_copy(w13_weight)
             self._cpu_w2: torch.Tensor = _pinned_cpu_copy(w2_weight)
 
-        self._sq = self._store is not None and getattr(self._store, "sc13", None) is not None  # NVMe tier holding fp8 twins
+        self._sq = self._store is not None and getattr(self._store, "sc13", None) is not None and not self._i8  # NVMe tier holding fp8 twins
         if self._lq or self._sq:
             if self._lq:
                 self._q13, self._s13 = _quantize_rows_fp8(w13_weight, cuda_device)
@@ -478,7 +484,12 @@ class CachedWeightProvider:
     def _copy_expert(self, slot: int, expert_id: int) -> None:
         if self._store is not None:
             ent, h13, h2 = self._store.get(expert_id)
-            if self._sq:
+            if self._i8:
+                self._buf_w13[slot].copy_(h13, non_blocking=True)
+                self._buf_w2[slot].copy_(h2, non_blocking=True)
+                self._buf_w13_scale[slot].copy_(self._is13[expert_id])
+                self._buf_w2_scale[slot].copy_(self._is2[expert_id])
+            elif self._sq:
                 for src, sc, (stage, tmp), buf in (
                     (h13, self._s13, self._st13, self._buf_w13),
                     (h2, self._s2, self._st2, self._buf_w2),
