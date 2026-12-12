@@ -186,6 +186,37 @@ def alloc(shape: tuple[int, ...], dtype: torch.dtype, name: str) -> torch.Tensor
     return ft.tensor
 
 
+def _fp8_mode() -> bool:
+    return os.environ.get("VLLM_MOE_CACHE_LINK_FP8", "0") == "1"
+
+
+def _quantized_copy(ft: "FileTensor") -> tuple["FileTensor", torch.Tensor]:
+    """fp8 (e4m3, per-row scale) twin of a bf16/fp16 expert file, and its scales on the GPU.
+
+    The twin is half the size, so the host pool holds twice the experts and each read or PCIe copy moves
+    half the bytes. It is built once from the full-precision file (persistent with the tag, like the original) and the
+    scales sit next to it. Lossy (about 2.6% relative weight error).
+    """
+    path = ft.path[:-4] + "-q.bin"
+    qshape = tuple(ft.shape)
+    fq = FileTensor(path, qshape, torch.float8_e4m3fn)
+    spath = path + ".scale"
+    if fq.complete and os.path.exists(spath):
+        sc = torch.load(spath)
+    else:
+        fq.complete = False
+        E, R, C = qshape
+        sc = torch.empty((E, R, 1), dtype=ft.dtype)
+        dev = torch.device("cuda")
+        for e in range(E):
+            x = ft.tensor[e].to(dev, torch.float32)
+            sce = (x.abs().amax(dim=1, keepdim=True) / 448.0).clamp_min(1e-12).to(ft.dtype)
+            fq.tensor[e].copy_(torch.clamp(x / sce.float(), -448.0, 448.0).to(torch.float8_e4m3fn).cpu())
+            sc[e] = sce.cpu()
+        torch.save(sc, spath)
+    return fq, sc.to("cuda")
+
+
 class _Entry:
     __slots__ = ("slot", "freq", "last", "fut", "ev")
 
@@ -307,6 +338,14 @@ class ExpertStore:
 
     def __init__(self, f13: FileTensor, f2: FileTensor, top_k: int = 0):
         global _pool, _uid
+        self.sc13: torch.Tensor | None = None  # fp8 mode: row scales of the fp8 twin files, on the GPU
+        self.sc2: torch.Tensor | None = None
+        if _fp8_mode() and f13.dtype in (torch.bfloat16, torch.float16):
+            orig13, orig2 = f13, f2
+            f13, self.sc13 = _quantized_copy(orig13)
+            f2, self.sc2 = _quantized_copy(orig2)
+            orig13.finalize()  # the full-precision files are only read to build the twins
+            orig2.finalize()
         self.f13, self.f2 = f13, f2
         self.pad13 = _round_up(f13.rec)
         slot_bytes = self.pad13 + _round_up(f2.rec)

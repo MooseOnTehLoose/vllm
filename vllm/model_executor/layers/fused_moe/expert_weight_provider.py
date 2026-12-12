@@ -175,9 +175,13 @@ class CachedWeightProvider:
             self._cpu_w13: torch.Tensor = _pinned_cpu_copy(w13_weight)
             self._cpu_w2: torch.Tensor = _pinned_cpu_copy(w2_weight)
 
-        if self._lq:
-            self._q13, self._s13 = _quantize_rows_fp8(w13_weight, cuda_device)
-            self._q2, self._s2 = _quantize_rows_fp8(w2_weight, cuda_device)
+        self._sq = self._store is not None and getattr(self._store, "sc13", None) is not None  # NVMe tier holding fp8 twins
+        if self._lq or self._sq:
+            if self._lq:
+                self._q13, self._s13 = _quantize_rows_fp8(w13_weight, cuda_device)
+                self._q2, self._s2 = _quantize_rows_fp8(w2_weight, cuda_device)
+            else:
+                self._s13, self._s2 = self._store.sc13, self._store.sc2
             for w in (w13_weight, w2_weight):
                 key = (str(cuda_device), tuple(w.shape[1:]), w.dtype)
                 if key not in _LQ_STAGE:
@@ -185,7 +189,7 @@ class CachedWeightProvider:
                         torch.empty(w.shape[1:], dtype=torch.float8_e4m3fn, device=cuda_device),
                         torch.empty(w.shape[1:], dtype=w.dtype, device=cuda_device),
                     )
-            if not getattr(CachedWeightProvider, "_lq_logged", False):
+            if self._lq and not getattr(CachedWeightProvider, "_lq_logged", False):
                 CachedWeightProvider._lq_logged = True
                 ref = w13_weight[0].to(cuda_device, torch.float32)
                 deq = self._q13[0].to(cuda_device).to(torch.float32) * self._s13[0].float()
@@ -195,6 +199,9 @@ class CachedWeightProvider:
                     (self._q13.numel() + self._q2.numel()) / 2**30,
                     ((ref - deq).norm() / ref.norm()).item(),
                 )
+            if self._sq and not getattr(CachedWeightProvider, "_sq_logged", False):
+                CachedWeightProvider._sq_logged = True
+                logger.info("Expert cache: NVMe tier reads fp8 twin files (half the bytes per expert), dequantized on the GPU")
             self._st13 = _LQ_STAGE[(str(cuda_device), tuple(w13_weight.shape[1:]), w13_weight.dtype)]
             self._st2 = _LQ_STAGE[(str(cuda_device), tuple(w2_weight.shape[1:]), w2_weight.dtype)]
 
@@ -431,8 +438,17 @@ class CachedWeightProvider:
     def _copy_expert(self, slot: int, expert_id: int) -> None:
         if self._store is not None:
             ent, h13, h2 = self._store.get(expert_id)
-            self._buf_w13[slot].copy_(h13, non_blocking=True)
-            self._buf_w2[slot].copy_(h2, non_blocking=True)
+            if self._sq:
+                for src, sc, (stage, tmp), buf in (
+                    (h13, self._s13, self._st13, self._buf_w13),
+                    (h2, self._s2, self._st2, self._buf_w2),
+                ):
+                    stage.copy_(src, non_blocking=True)
+                    tmp.copy_(stage)
+                    torch.mul(tmp, sc[expert_id], out=buf[slot])
+            else:
+                self._buf_w13[slot].copy_(h13, non_blocking=True)
+                self._buf_w2[slot].copy_(h2, non_blocking=True)
             ev = torch.cuda.Event()
             ev.record()  # the pool buffer may not be reused before these copies finish
             ent.ev = ev
@@ -774,6 +790,7 @@ def run_with_expert_cache(
         provider.trace(hidden, topk_ids)
     if provider._prefetch and provider._pred_mode == "pregate" and hidden is not None:
         provider.compute_pregate(hidden, topk_ids.shape[1])
+    raw_run = run
     if provider._prefetch:
         inner = run
 
@@ -804,8 +821,11 @@ def run_with_expert_cache(
     if len(plan) == 1:
         rows, unique_ids = plan[0]
         res = provider.prepare(topk_ids, unique_ids)
-        if provider._cgraph and graph_inputs is not None and not provider._prefetch and topk_ids.shape[0] <= provider._cgraph_max:
-            return provider.run_graphed(run, res, graph_inputs[0], graph_inputs[1], topk_ids)
+        if provider._cgraph and graph_inputs is not None and topk_ids.shape[0] <= provider._cgraph_max:
+            out = provider.run_graphed(raw_run, res, graph_inputs[0], graph_inputs[1], topk_ids)
+            if provider._prefetch:
+                provider.mark_used()  # recorded after the replay, never inside the capture
+            return out
         return run(res, rows, True)
     return torch.cat(
         [

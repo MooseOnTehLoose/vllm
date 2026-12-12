@@ -5,6 +5,7 @@ from collections.abc import Callable, Iterable
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Literal, cast, overload
 
+import os
 import torch
 
 from vllm.config import get_current_vllm_config
@@ -271,8 +272,15 @@ class RoutedExperts(PluggableLayer):
                 "or sequence parallelism."
             )
         vllm_config = get_current_vllm_config()
-        if self._moe_expert_cache_prefetch and not vllm_config.model_config.enforce_eager:
-            raise ValueError("--moe-expert-cache-prefetch requires --enforce-eager")
+        if (
+            self._moe_expert_cache_prefetch
+            and not vllm_config.model_config.enforce_eager
+            and os.environ.get("VLLM_MOE_CACHE_GRAPH", "0") != "1"
+        ):
+            raise ValueError(
+                "--moe-expert-cache-prefetch requires --enforce-eager, or VLLM_MOE_CACHE_GRAPH=1 "
+                "(the expert kernels then run in per-layer graphs and prefetch overlaps with them)"
+            )
         if not vllm_config.model_config.enforce_eager:
             splitting_ops = vllm_config.compilation_config.splitting_ops or []
             if "vllm::moe_forward" not in splitting_ops:
