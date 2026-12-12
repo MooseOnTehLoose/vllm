@@ -365,6 +365,10 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, CustomOp):
         assert self.moe_kernel is not None
 
         provider = layer.expert_weight_provider
+        if provider is not None and provider._cpu and (
+            "silu" not in str(layer.activation).lower() or layer.apply_router_weight_on_input
+        ):
+            provider._cpu = False  # the CPU expert path implements SwiGLU with the router weight on the output only
         if provider is not None:
 
             def run(

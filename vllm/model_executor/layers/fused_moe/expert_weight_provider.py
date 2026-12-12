@@ -110,6 +110,9 @@ MoECacheSplit = Literal["token", "expert"]
 
 # Every row: what the expert split passes, since it never cuts the batch.
 _ALL_ROWS = slice(None)
+_CPU_PROF = [0.0] * 8
+import threading as _threading_mod
+_CPU_TLS = _threading_mod.local()
 
 
 @dataclass
@@ -345,6 +348,39 @@ class CachedWeightProvider:
             _CHAIN.append(self)
             self._next = _CHAIN[0]
 
+        # ---- CPU assist (VLLM_MOE_CACHE_CPU=1, with VLLM_MOE_CACHE_INT8=1, RAM tier): a decode-sized call computes the
+        # experts that are not resident on the CPU from the pinned int8 mirror, while the GPU runs the resident ones,
+        # and starts the copies that would have made them resident in the background (so a miss no longer holds up
+        # the layer). The CPU result is uploaded and added to the layer output.
+        self._cpu = (
+            _tos.environ.get("VLLM_MOE_CACHE_CPU", "0") == "1"
+            and self._i8
+            and self._store is None
+            and w13_weight.dtype == torch.bfloat16
+        )
+        self._rows_host = None  # the decode-sized routing rows plan_chunks read back
+        self.cpu_experts = 0
+        self.cpu_calls = 0
+        if self._cpu:
+            self._cpu_max_tokens = int(_tos.environ.get("VLLM_MOE_CACHE_CPU_MAX_TOKENS", "8"))
+            self._cpu_max_experts = int(_tos.environ.get("VLLM_MOE_CACHE_CPU_MAX_EXPERTS", "24"))
+            threads = int(_tos.environ.get("VLLM_MOE_CACHE_CPU_THREADS", "16"))
+            self._cpu_threads = threads
+            hid = w2_weight.shape[1]
+            self._cpu_I = w13_weight.shape[1] // 2
+            self._is13_cpu = self._is13.cpu()
+            self._is2_cpu = self._is2.cpu()
+            self._x_pin = torch.empty((self._cpu_max_tokens, w13_weight.shape[2]), dtype=w13_weight.dtype).pin_memory()
+            self._w_pin = torch.empty((self._cpu_max_tokens, 64), dtype=torch.float32).pin_memory()
+            self._y_pin = torch.empty((self._cpu_max_tokens, hid), dtype=w13_weight.dtype).pin_memory()
+            self._y_dev = torch.empty((self._cpu_max_tokens, hid), dtype=w13_weight.dtype, device=cuda_device)
+            self._cpu_ev = None
+            if self._copy_stream is None:
+                self._copy_stream = _copy_stream_for(cuda_device)
+            if not getattr(CachedWeightProvider, "_cpu_logged", False):
+                CachedWeightProvider._cpu_logged = True
+                logger.info("Expert cache: CPU assist active (%d threads, up to %d tokens per call)", threads, self._cpu_max_tokens)
+
     @property
     def buf_w13(self) -> torch.Tensor:
         return self._buf_w13
@@ -393,6 +429,7 @@ class CachedWeightProvider:
                 cache can hold, which no amount of splitting can fix.
         """
         num_rows = topk_ids.size(0)
+        self._rows_host = None
         if num_rows == 0:
             return [(slice(0, 0), [])]
 
@@ -402,6 +439,7 @@ class CachedWeightProvider:
             # Decode-sized: one device-to-host copy of the ids, deduplicated on
             # the host. Skips the device-side sort that unique() launches.
             rows = topk_ids.tolist()
+            self._rows_host = rows
             flat = sorted({e for r in rows for e in r})
             if len(flat) <= self.capacity:
                 return [(slice(0, num_rows), flat)]
@@ -551,7 +589,7 @@ class CachedWeightProvider:
 
     def mark_used(self) -> None:
         """Record that this layer's kernel has been issued; copies into its slots wait for it."""
-        if self._prefetch:
+        if self._prefetch or self._cpu:
             ev = torch.cuda.Event()
             ev.record()
             self._use_event = ev
@@ -646,6 +684,76 @@ class CachedWeightProvider:
                 self._cs_dirty = True
 
     @torch.compiler.disable
+    @torch.compiler.disable
+    def run_cpu_assist(self, run, unique_ids, topk_ids, x, topk_weights):
+        """Decode-sized call with experts missing: GPU runs the resident ones, the CPU the rest. None = not applicable."""
+        miss = [e for e in unique_ids if e >= 0 and e not in self._lru]
+        if not miss or len(miss) > self._cpu_max_experts:
+            return None
+        B = x.shape[0]
+        rows = self._rows_host
+        if rows is None or len(rows) != B or topk_weights.shape[1] > self._w_pin.shape[1]:
+            return None
+        import threading as _th
+        import time as _t
+        t0 = _t.perf_counter()
+        if getattr(_CPU_TLS, "n", None) != self._cpu_threads:
+            torch.set_num_threads(self._cpu_threads)  # OpenMP's thread count is per calling thread: set it where the matmuls run
+            _CPU_TLS.n = self._cpu_threads
+            logger.info("CPU assist: %d intra-op threads on thread %s (torch reports %d)", self._cpu_threads, _th.current_thread().name, torch.get_num_threads())
+        if self._cpu_ev is not None:
+            self._cpu_ev.synchronize()  # the previous upload has read _y_pin
+        K = topk_weights.shape[1]
+        self._x_pin[:B].copy_(x, non_blocking=True)
+        self._w_pin[:B, :K].copy_(topk_weights, non_blocking=True)
+        ev = torch.cuda.Event()
+        ev.record()
+        t1 = _t.perf_counter()
+        res = self.prepare(topk_ids, unique_ids, cpu_skip=set(miss))
+        t2 = _t.perf_counter()
+        if self._cgraph and B <= self._cgraph_max:
+            out = self.run_graphed(run, res, x, topk_weights, topk_ids)
+        else:
+            out = run(res, _ALL_ROWS, True)
+        t3 = _t.perf_counter()
+        ev.synchronize()  # x and the weights are on the host
+        t4 = _t.perf_counter()
+        import torch.nn.functional as F
+
+        wnp = self._w_pin[:B].numpy()
+        acc = torch.zeros((B, self._y_pin.shape[1]), dtype=torch.float32)
+        I = self._cpu_I
+        for e in miss:
+            toks = [t for t, r in enumerate(rows) for ee in r if ee == e]
+            ws = [float(wnp[t, k]) for t, r in enumerate(rows) for k, ee in enumerate(r) if ee == e]
+            ti = torch.tensor(toks)
+            xe = self._x_pin[ti]
+            h = torch._weight_int8pack_mm(xe, self._i13[e], self._is13_cpu[e])
+            a = F.silu(h[:, :I]) * h[:, I:]
+            y = torch._weight_int8pack_mm(a, self._i2[e], self._is2_cpu[e]).float()
+            acc.index_add_(0, ti, y * torch.tensor(ws, dtype=torch.float32)[:, None])
+        t5 = _t.perf_counter()
+        self._y_pin[:B].copy_(acc.to(self._y_pin.dtype))
+        self._y_dev[:B].copy_(self._y_pin[:B], non_blocking=True)
+        self._cpu_ev = torch.cuda.Event()
+        self._cpu_ev.record()
+        out += self._y_dev[:B]
+        self.mark_used()
+        self.cpu_experts += len(miss)
+        self.cpu_calls += 1
+        t6 = _t.perf_counter()
+        pr = _CPU_PROF
+        for i, v in enumerate((t1 - t0, t2 - t1, t3 - t2, t4 - t3, t5 - t4, t6 - t5, float(len(miss)))):
+            pr[i] += v
+        pr[7] += 1
+        if pr[7] % 2000 == 0:
+            n = pr[7]
+            logger.info(
+                "CPU assist per call (ms): pre %.3f prepare %.3f gpu-launch %.3f d2h-wait %.3f cpu-compute %.3f upload %.3f; misses/call %.2f",
+                *(1e3 * pr[i] / n for i in range(6)), pr[6] / n,
+            )
+        return out
+
     def run_graphed(self, run, res, x, topk_weights, topk_ids):
         """Run the expert kernels through a CUDA graph private to this layer.
 
@@ -677,7 +785,10 @@ class CachedWeightProvider:
         return out
 
     def prepare(
-        self, topk_ids: torch.Tensor, unique_ids: list[int] | None = None
+        self,
+        topk_ids: torch.Tensor,
+        unique_ids: list[int] | None = None,
+        cpu_skip: set[int] | None = None,
     ) -> ExpertWeightResult:
         """Make a set of experts resident and return the map selecting them.
 
@@ -745,8 +856,9 @@ class CachedWeightProvider:
                     self._lru[expert_id] = [slot, 1, self._clock]
                     self.misses += 1
 
-        if cs is not None and self._cs_dirty:
-            # GPU-side wait: the host keeps launching while the copies finish.
+        if cs is not None and self._cs_dirty and not cpu_skip:
+            # GPU-side wait: the host keeps launching while the copies finish. (With cpu_skip the experts being copied
+            # are not part of this call's kernel; the next call waits for them.)
             ev = torch.cuda.Event()
             ev.record(cs)
             torch.cuda.current_stream().wait_event(ev)
@@ -782,6 +894,8 @@ class CachedWeightProvider:
         mh.fill(-1)  # numpy view of the pinned mirror: a torch setitem per expert costs ~10 us of host time each
         lru = self._lru
         for expert_id in unique_ids:
+            if cpu_skip and expert_id in cpu_skip:
+                continue  # computed on the CPU this call; resident from the next one
             mh[expert_id] = lru[expert_id][0]
         # Upload without blocking the host, with or without prefetch: a
         # synchronous copy stalls the stream once per layer per step. The
@@ -876,6 +990,10 @@ def run_with_expert_cache(
     plan = provider.plan_chunks(topk_ids)
     if len(plan) == 1:
         rows, unique_ids = plan[0]
+        if provider._cpu and graph_inputs is not None and topk_ids.shape[0] <= provider._cpu_max_tokens:
+            out = provider.run_cpu_assist(raw_run, unique_ids, topk_ids, graph_inputs[0], graph_inputs[1])
+            if out is not None:
+                return out
         res = provider.prepare(topk_ids, unique_ids)
         if provider._cgraph and graph_inputs is not None and topk_ids.shape[0] <= provider._cgraph_max:
             out = provider.run_graphed(raw_run, res, graph_inputs[0], graph_inputs[1], topk_ids)
