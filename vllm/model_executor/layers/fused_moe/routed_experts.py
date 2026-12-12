@@ -382,7 +382,9 @@ class RoutedExperts(PluggableLayer):
         # Without this the kernel would index full-length, expert-indexed
         # scales with slot ids and scale every expert by whichever one happens
         # to occupy its slot.
-        if provider.buf_w13_scale is not None:
+        # (int8-resident slots have their own scale buffers and no scale parameters on the layer; the
+        # quant method installs a config pointing at those buffers after this returns.)
+        if provider.buf_w13_scale is not None and not getattr(provider, "_i8", False):
             assert provider.buf_w2_scale is not None
             # A quant config that already exists captured the expert-indexed
             # scales, and the kernel keeps whatever it captured -- repointing

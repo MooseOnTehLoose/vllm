@@ -288,6 +288,14 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, CustomOp):
             # scratch buffer instead, but forward still needs a kernel.
             self.moe_quant_config = self.get_fused_moe_quant_config(layer)
             layer._maybe_init_expert_lru_cache()
+            prov = layer.expert_weight_provider
+            if prov is not None and getattr(prov, "_i8", False):
+                # int8-resident slots: the kernel reads int8 weights and the slots' row scales (fixed buffers)
+                from vllm.model_executor.layers.fused_moe.config import int8_w8a16_moe_quant_config
+
+                self.moe_quant_config = int8_w8a16_moe_quant_config(
+                    w1_scale=prov._buf_w13_scale, w2_scale=prov._buf_w2_scale
+                )
             if self.moe_kernel is None:  # type: ignore[has-type]
                 assert self.experts_cls is not None
                 self.moe_kernel = make_unquantized_moe_kernel(

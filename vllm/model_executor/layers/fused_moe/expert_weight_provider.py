@@ -65,6 +65,23 @@ def _quantize_rows_fp8(w: torch.Tensor, device) -> tuple[torch.Tensor, torch.Ten
     return q, sc
 
 
+def _quantize_rows_int8(w: torch.Tensor, device) -> tuple[torch.Tensor, torch.Tensor]:
+    """Per-row (output channel) symmetric int8 quantization of an ``[E, R, C]`` expert tensor.
+
+    Returns a pinned host int8 tensor and ``[E, R]`` scales in the weight dtype on ``device``. The scale is rounded to
+    the weight dtype before quantizing, so the kernel's multiply by it is exactly what was divided by.
+    """
+    E, R, C = w.shape
+    q = torch.empty((E, R, C), dtype=torch.int8, device="cpu", pin_memory=True)
+    sc = torch.empty((E, R), dtype=w.dtype, device=device)
+    for e in range(E):
+        x = w[e].to(device=device, dtype=torch.float32)
+        s = (x.abs().amax(dim=1) / 127.0).clamp_min(1e-12).to(w.dtype)
+        q[e].copy_(torch.clamp((x / s.float()[:, None]).round(), -127, 127).to(torch.int8))
+        sc[e] = s
+    return q, sc
+
+
 def _pinned_cpu_copy(src: torch.Tensor) -> torch.Tensor:
     """Pinned CPU copy of *src* with exactly one cross-device transfer.
 
@@ -168,7 +185,25 @@ class CachedWeightProvider:
             and w13_scale is None
             and w13_weight.dtype in (torch.bfloat16, torch.float16)
         )
-        if self._lq or self._store is not None:  # NVMe tier: no host mirror of the whole layer; experts are read into a shared pinned pool
+        # int8-resident slots (opt-in, lossy): host mirror AND GPU slots hold int8 with per-row scales and the kernel
+        # runs its int8 w8a16 path directly, so a slot takes half the VRAM (twice the experts in the same budget)
+        # and a miss moves half the bytes with no dequantize step.
+        self._i8 = (
+            _tos.environ.get("VLLM_MOE_CACHE_INT8", "0") == "1"
+            and self._store is None
+            and w13_scale is None
+            and w13_weight.dtype in (torch.bfloat16, torch.float16)
+        )
+        if self._i8:
+            self._lq = False
+            self._i13, self._is13 = _quantize_rows_int8(w13_weight, cuda_device)
+            self._i2, self._is2 = _quantize_rows_int8(w2_weight, cuda_device)
+            if not getattr(CachedWeightProvider, "_i8_logged", False):
+                CachedWeightProvider._i8_logged = True
+                ref = w13_weight[0].to(cuda_device, torch.float32)
+                deq = self._i13[0].to(cuda_device).to(torch.float32) * self._is13[0].float()[:, None]
+                logger.info("Expert cache: int8-resident slots active; expert 0 w13 relative error %.4f", ((ref - deq).norm() / ref.norm()).item())
+        if self._lq or self._i8 or self._store is not None:  # NVMe tier: no host mirror of the whole layer; experts are read into a shared pinned pool
             self._cpu_w13 = None
             self._cpu_w2 = None
         else:
@@ -208,13 +243,13 @@ class CachedWeightProvider:
         self._buf_w13: torch.Tensor = torch.empty(
             capacity,
             *w13_weight.shape[1:],
-            dtype=w13_weight.dtype,
+            dtype=torch.int8 if self._i8 else w13_weight.dtype,
             device=cuda_device,
         )
         self._buf_w2: torch.Tensor = torch.empty(
             capacity,
             *w2_weight.shape[1:],
-            dtype=w2_weight.dtype,
+            dtype=torch.int8 if self._i8 else w2_weight.dtype,
             device=cuda_device,
         )
 
@@ -235,6 +270,11 @@ class CachedWeightProvider:
                 dtype=w2_scale.dtype,
                 device=cuda_device,
             )
+        elif self._i8:
+            self._cpu_w13_scale = None
+            self._cpu_w2_scale = None
+            self._buf_w13_scale = torch.zeros(capacity, w13_weight.shape[1], dtype=w13_weight.dtype, device=cuda_device)
+            self._buf_w2_scale = torch.zeros(capacity, w2_weight.shape[1], dtype=w2_weight.dtype, device=cuda_device)
         else:
             self._cpu_w13_scale = None
             self._cpu_w2_scale = None
@@ -452,6 +492,11 @@ class CachedWeightProvider:
             ev = torch.cuda.Event()
             ev.record()  # the pool buffer may not be reused before these copies finish
             ent.ev = ev
+        elif self._i8:
+            self._buf_w13[slot].copy_(self._i13[expert_id], non_blocking=True)
+            self._buf_w2[slot].copy_(self._i2[expert_id], non_blocking=True)
+            self._buf_w13_scale[slot].copy_(self._is13[expert_id])  # device to device: the scales stay on the GPU
+            self._buf_w2_scale[slot].copy_(self._is2[expert_id])
         elif self._lq:
             for q, sc, (stage, tmp), buf in (
                 (self._q13, self._s13, self._st13, self._buf_w13),
@@ -463,7 +508,7 @@ class CachedWeightProvider:
         else:
             self._buf_w13[slot].copy_(self._cpu_w13[expert_id], non_blocking=True)
             self._buf_w2[slot].copy_(self._cpu_w2[expert_id], non_blocking=True)
-        if self._buf_w13_scale is not None:
+        if self._buf_w13_scale is not None and not self._i8:
             assert self._cpu_w13_scale is not None
             assert self._cpu_w2_scale is not None
             assert self._buf_w2_scale is not None
