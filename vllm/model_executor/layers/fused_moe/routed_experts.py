@@ -275,7 +275,7 @@ class RoutedExperts(PluggableLayer):
         if (
             self._moe_expert_cache_prefetch
             and not vllm_config.model_config.enforce_eager
-            and os.environ.get("VLLM_MOE_CACHE_GRAPH", "0") != "1"
+            and os.environ.get("VLLM_MOE_CACHE_GRAPH", "1") != "1"
         ):
             raise ValueError(
                 "--moe-expert-cache-prefetch requires --enforce-eager, or VLLM_MOE_CACHE_GRAPH=1 "

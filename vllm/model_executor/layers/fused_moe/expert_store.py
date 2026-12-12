@@ -191,7 +191,12 @@ def _fp8_mode() -> bool:
 
 
 def _int8_mode() -> bool:
-    return os.environ.get("VLLM_MOE_CACHE_INT8", "0") == "1"
+    """int8-resident slots: on by default; VLLM_MOE_CACHE_INT8=0 turns them off. Asking for the fp8 link
+    (VLLM_MOE_CACHE_LINK_FP8=1) without setting INT8 selects fp8 instead."""
+    v = os.environ.get("VLLM_MOE_CACHE_INT8")
+    if v is not None:
+        return v == "1"
+    return os.environ.get("VLLM_MOE_CACHE_LINK_FP8", "0") != "1"
 
 
 def _int8_copy(ft: "FileTensor") -> tuple["FileTensor", torch.Tensor]:

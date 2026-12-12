@@ -189,7 +189,7 @@ class CachedWeightProvider:
         # runs its int8 w8a16 path directly, so a slot takes half the VRAM (twice the experts in the same budget)
         # and a miss moves half the bytes with no dequantize step.
         self._i8 = (
-            _tos.environ.get("VLLM_MOE_CACHE_INT8", "0") == "1"
+            expert_store._int8_mode()
             and (self._store is None or getattr(self._store, "i8", False))
             and w13_scale is None
             and w13_weight.dtype in (torch.bfloat16, torch.float16)
@@ -313,7 +313,7 @@ class CachedWeightProvider:
         self._copy_stream = None
         self._use_event = None  # recorded on the compute stream after this layer's kernel
         self._mapping_host_np = self._mapping_host.numpy()
-        self._cgraph = _tos.environ.get("VLLM_MOE_CACHE_GRAPH", "0") == "1"  # per-layer kernel graphs, decode-sized batches
+        self._cgraph = _tos.environ.get("VLLM_MOE_CACHE_GRAPH", "1") == "1"  # per-layer kernel graphs, decode-sized batches (on by default; =0 turns them off)
         self._cgraph_max = int(_tos.environ.get("VLLM_MOE_CACHE_GRAPH_MAX", "8"))
         self._cg: dict = {}
         self._map_event = None  # host-visible: the last mapping upload finished reading _mapping_host
