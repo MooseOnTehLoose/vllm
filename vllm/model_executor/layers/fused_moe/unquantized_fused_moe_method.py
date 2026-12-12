@@ -293,16 +293,30 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, CustomOp):
                 # int8-resident slots: the kernel reads int8 weights and the slots' row scales (fixed buffers)
                 from vllm.model_executor.layers.fused_moe.config import int8_w8a16_moe_quant_config
 
-                self.moe_quant_config = int8_w8a16_moe_quant_config(
-                    w1_scale=prov._buf_w13_scale, w2_scale=prov._buf_w2_scale
-                )
+                if getattr(prov, "_i4", False):
+                    from vllm.model_executor.layers.fused_moe.config import int4_w4a16_moe_quant_config
+
+                    self.moe_quant_config = int4_w4a16_moe_quant_config(
+                        w1_scale=prov._buf_w13_scale,
+                        w2_scale=prov._buf_w2_scale,
+                        block_shape=[0, prov._i4_group],
+                    )
+                else:
+                    self.moe_quant_config = int8_w8a16_moe_quant_config(
+                        w1_scale=prov._buf_w13_scale, w2_scale=prov._buf_w2_scale
+                    )
             if self.moe_kernel is None:  # type: ignore[has-type]
                 assert self.experts_cls is not None
+                experts_cls = self.experts_cls
+                if prov is not None and getattr(prov, "_i4", False):
+                    from vllm.model_executor.layers.fused_moe.experts.triton_moe import TritonWNA16Experts
+
+                    experts_cls = TritonWNA16Experts  # the group-wise int4 kernel path
                 self.moe_kernel = make_unquantized_moe_kernel(
                     quant_config=self.moe_quant_config,
                     moe_config=self.moe,
                     backend=self.unquantized_backend,
-                    experts_cls=self.experts_cls,
+                    experts_cls=experts_cls,
                     routing_tables=layer._expert_routing_tables(),
                 )
         else:

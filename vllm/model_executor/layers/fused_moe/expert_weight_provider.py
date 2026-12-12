@@ -82,6 +82,42 @@ def _quantize_rows_int8(w: torch.Tensor, device) -> tuple[torch.Tensor, torch.Te
     return q, sc
 
 
+def _int4_group() -> int:
+    return int(_tos.environ.get("VLLM_MOE_CACHE_INT4_GROUP", "128"))
+
+
+def _quantize_int4(w: torch.Tensor, device, group: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Group-wise symmetric int4 quantization of an ``[E, R, C]`` expert tensor, for the kernel's int4 w4a16 path.
+
+    Returns pinned host uint8 ``[E, R, C // 2]`` (element k in byte k // 2, even k in the low nibble, value + 8) and
+    ``[E, R, C // group]`` scales in the weight dtype on ``device``. Each group's clip (1.0 to 0.7 of its absolute
+    maximum) is the one with the least squared error.
+    """
+    E, R, C = w.shape
+    assert C % group == 0 and C % 2 == 0, f"int4 groups of {group} do not divide {C}"
+    q = torch.empty((E, R, C // 2), dtype=torch.uint8, device="cpu", pin_memory=True)
+    sc = torch.empty((E, R, C // group), dtype=w.dtype, device=device)
+    for e in range(E):
+        x = w[e].to(device=device, dtype=torch.float32).view(R, C // group, group)
+        amax = x.abs().amax(dim=2, keepdim=True).clamp_min(1e-12)
+        best_err = None
+        for clip in (1.0, 0.9, 0.8, 0.7):
+            s_ = (amax * clip / 7.0).to(w.dtype).float()
+            qq = torch.clamp((x / s_).round(), -8, 7)
+            err = ((qq * s_ - x) ** 2).sum(dim=2, keepdim=True)
+            if best_err is None:
+                best_err, best_s, best_q = err, s_, qq
+            else:
+                m = err < best_err
+                best_err = torch.where(m, err, best_err)
+                best_s = torch.where(m, s_, best_s)
+                best_q = torch.where(m, qq, best_q)
+        u = (best_q + 8).to(torch.uint8).view(R, C)
+        q[e].copy_((u[:, 0::2] | (u[:, 1::2] << 4)))
+        sc[e] = best_s.view(R, C // group).to(w.dtype)
+    return q, sc
+
+
 def _pinned_cpu_copy(src: torch.Tensor) -> torch.Tensor:
     """Pinned CPU copy of *src* with exactly one cross-device transfer.
 
@@ -188,7 +224,15 @@ class CachedWeightProvider:
         # int8-resident slots (opt-in, lossy): host mirror AND GPU slots hold int8 with per-row scales and the kernel
         # runs its int8 w8a16 path directly, so a slot takes half the VRAM (twice the experts in the same budget)
         # and a miss moves half the bytes with no dequantize step.
-        self._i8 = (
+        # VLLM_MOE_CACHE_INT4=1 (RAM tier only): the same with group-wise int4, a quarter of the bf16 bytes
+        self._i4 = (
+            _tos.environ.get("VLLM_MOE_CACHE_INT4", "0") == "1"
+            and self._store is None
+            and w13_scale is None
+            and w13_weight.dtype in (torch.bfloat16, torch.float16)
+        )
+        self._i4_group = _int4_group()
+        self._i8 = self._i4 or (
             _tos.environ.get("VLLM_MOE_CACHE_INT8", "0") == "1"
             and (self._store is None or getattr(self._store, "i8", False))
             and w13_scale is None
@@ -200,6 +244,19 @@ class CachedWeightProvider:
             if not getattr(CachedWeightProvider, "_i8_logged", False):
                 CachedWeightProvider._i8_logged = True
                 logger.info("Expert cache: int8-resident slots active; NVMe tier reads int8 twin files")
+        elif self._i4:
+            self._lq = False
+            g = self._i4_group
+            self._i13, self._is13 = _quantize_int4(w13_weight, cuda_device, g)
+            self._i2, self._is2 = _quantize_int4(w2_weight, cuda_device, g)
+            if not getattr(CachedWeightProvider, "_i8_logged", False):
+                CachedWeightProvider._i8_logged = True
+                x = w13_weight[0].to(cuda_device, torch.float32)
+                lo = (self._i13[0].to(cuda_device) & 0xF).to(torch.float32) - 8
+                hi = (self._i13[0].to(cuda_device) >> 4).to(torch.float32) - 8
+                u = torch.stack((lo, hi), dim=-1).view(x.shape)
+                deq = (u.view(x.shape[0], -1, g) * self._is13[0].float()[:, :, None]).view(x.shape)
+                logger.info("Expert cache: int4-resident slots active (group %d); expert 0 w13 relative error %.4f", g, ((x - deq).norm() / x.norm()).item())
         elif self._i8:
             self._lq = False
             self._i13, self._is13 = _quantize_rows_int8(w13_weight, cuda_device)
@@ -246,18 +303,26 @@ class CachedWeightProvider:
             self._st13 = _LQ_STAGE[(str(cuda_device), tuple(w13_weight.shape[1:]), w13_weight.dtype)]
             self._st2 = _LQ_STAGE[(str(cuda_device), tuple(w2_weight.shape[1:]), w2_weight.dtype)]
 
-        self._buf_w13: torch.Tensor = torch.empty(
-            capacity,
-            *w13_weight.shape[1:],
-            dtype=torch.int8 if self._i8 else w13_weight.dtype,
-            device=cuda_device,
-        )
-        self._buf_w2: torch.Tensor = torch.empty(
-            capacity,
-            *w2_weight.shape[1:],
-            dtype=torch.int8 if self._i8 else w2_weight.dtype,
-            device=cuda_device,
-        )
+        if self._i4:
+            self._buf_w13: torch.Tensor = torch.empty(
+                capacity, w13_weight.shape[1], w13_weight.shape[2] // 2, dtype=torch.uint8, device=cuda_device
+            )
+            self._buf_w2: torch.Tensor = torch.empty(
+                capacity, w2_weight.shape[1], w2_weight.shape[2] // 2, dtype=torch.uint8, device=cuda_device
+            )
+        else:
+            self._buf_w13 = torch.empty(
+                capacity,
+                *w13_weight.shape[1:],
+                dtype=torch.int8 if self._i8 else w13_weight.dtype,
+                device=cuda_device,
+            )
+            self._buf_w2 = torch.empty(
+                capacity,
+                *w2_weight.shape[1:],
+                dtype=torch.int8 if self._i8 else w2_weight.dtype,
+                device=cuda_device,
+            )
 
         if w13_scale is not None and w2_scale is not None:
             # Pinned for the same reason the weights are: these are copied on
@@ -279,8 +344,13 @@ class CachedWeightProvider:
         elif self._i8:
             self._cpu_w13_scale = None
             self._cpu_w2_scale = None
-            self._buf_w13_scale = torch.zeros(capacity, w13_weight.shape[1], dtype=w13_weight.dtype, device=cuda_device)
-            self._buf_w2_scale = torch.zeros(capacity, w2_weight.shape[1], dtype=w2_weight.dtype, device=cuda_device)
+            if self._i4:
+                g = self._i4_group
+                self._buf_w13_scale = torch.zeros(capacity, w13_weight.shape[1], w13_weight.shape[2] // g, dtype=w13_weight.dtype, device=cuda_device)
+                self._buf_w2_scale = torch.zeros(capacity, w2_weight.shape[1], w2_weight.shape[2] // g, dtype=w2_weight.dtype, device=cuda_device)
+            else:
+                self._buf_w13_scale = torch.zeros(capacity, w13_weight.shape[1], dtype=w13_weight.dtype, device=cuda_device)
+                self._buf_w2_scale = torch.zeros(capacity, w2_weight.shape[1], dtype=w2_weight.dtype, device=cuda_device)
         else:
             self._cpu_w13_scale = None
             self._cpu_w2_scale = None
