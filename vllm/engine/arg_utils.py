@@ -595,6 +595,13 @@ class EngineArgs:
     offload_num_in_group: int = PrefetchOffloadConfig.offload_num_in_group
     offload_prefetch_step: int = PrefetchOffloadConfig.offload_prefetch_step
     offload_params: set[str] = get_field(PrefetchOffloadConfig, "offload_params")
+    moe_expert_cache_size: int = OffloadConfig.moe_expert_cache_size
+    moe_expert_cache_split: str = OffloadConfig.moe_expert_cache_split
+    moe_expert_cache_prefetch: bool = OffloadConfig.moe_expert_cache_prefetch
+    moe_expert_store_dirs: str = OffloadConfig.moe_expert_store_dirs
+    moe_expert_store_ram_gib: float = OffloadConfig.moe_expert_store_ram_gib
+    moe_expert_store_threads: int = OffloadConfig.moe_expert_store_threads
+    moe_expert_store_tag: str = OffloadConfig.moe_expert_store_tag
     gpu_memory_utilization: float | None = CacheConfig.gpu_memory_utilization
     kv_cache_memory_bytes: int | None = CacheConfig.kv_cache_memory_bytes
     enable_extensible_kv_cache: bool | None = CacheConfig.enable_extensible_kv_cache
@@ -1521,6 +1528,19 @@ class EngineArgs:
         offload_group.add_argument(
             "--offload-params", **prefetch_kwargs["offload_params"]
         )
+        offload_group.add_argument(
+            "--moe-expert-cache-size", **offload_kwargs["moe_expert_cache_size"]
+        )
+        offload_group.add_argument(
+            "--moe-expert-cache-split", **offload_kwargs["moe_expert_cache_split"]
+        )
+        offload_group.add_argument(
+            "--moe-expert-cache-prefetch", **offload_kwargs["moe_expert_cache_prefetch"]
+        )
+        for _f in ("dirs", "ram_gib", "threads", "tag"):
+            offload_group.add_argument(
+                f"--moe-expert-store-{_f.replace('_', '-')}", **offload_kwargs[f"moe_expert_store_{_f}"]
+            )
 
         # Multimodal related configs
         multimodal_kwargs = get_kwargs(MultiModalConfig)
@@ -2961,6 +2981,13 @@ class EngineArgs:
                 offload_prefetch_step=self.offload_prefetch_step,
                 offload_params=self.offload_params,
             ),
+            moe_expert_cache_size=self.moe_expert_cache_size,
+            moe_expert_cache_split=self.moe_expert_cache_split,
+            moe_expert_cache_prefetch=self.moe_expert_cache_prefetch,
+            moe_expert_store_dirs=self.moe_expert_store_dirs,
+            moe_expert_store_ram_gib=self.moe_expert_store_ram_gib,
+            moe_expert_store_threads=self.moe_expert_store_threads,
+            moe_expert_store_tag=self.moe_expert_store_tag,
         )
 
         if self.gdn_prefill_backend is not None:
