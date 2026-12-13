@@ -261,6 +261,9 @@ class Qwen3NextSparseMoeBlock(nn.Module):
             if self.shared_expert is None
             else None,
         )
+        from vllm.model_executor.layers.fused_moe.expert_weight_provider import register_pregate_gate
+
+        register_pregate_gate(self.experts, self.gate)
 
     def _run_shared_expert_outside_moe(self, vllm_config: VllmConfig) -> bool:
         """Subclasses return True to run the shared expert next to, not inside,
