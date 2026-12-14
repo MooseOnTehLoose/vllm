@@ -336,6 +336,13 @@ class MoERunner(MoERunnerInterface):
         )
         self._stable_output_bufs: dict[tuple, torch.Tensor] = {}
 
+        # With moe_forward as a splitting op (the expert cache) the gate GEMM would run eagerly inside the op, one
+        # extra launch sequence per layer; the model computes the router logits before the op instead (as it
+        # did before the runner took over the gate) so the GEMM stays inside the captured piece.
+        self.gate_outside = (
+            self._stable_moe_output and self.gate is not None and not self._fse_fuse_gate
+        )
+
         # For smuggling this layer into the fused moe custom op
         register_layer_for_moe_forward_op(vllm_config, self)
 
@@ -1068,7 +1075,7 @@ class MoERunner(MoERunnerInterface):
         # If the Runner holds the gate, apply it after the stream sync,
         # so it can run overlapped with the
         # NOTE: in future PR, MoE runner will always hold the gate.
-        if self.gate is not None:
+        if self.gate is not None and not self.gate_outside:
             if self._fse_fuse_gate:
                 router_logits = dispatch_unquantized_gemm()(
                     self, hidden_states, self._combined_gate_weight, None

@@ -233,8 +233,11 @@ class Qwen3MoeSparseMoeBlock(nn.Module):
         if self.is_sequence_parallel:
             hidden_states = sequence_parallel_chunk(hidden_states)
 
+        router_logits = hidden_states
+        if getattr(self.experts, "gate_outside", False):
+            router_logits, _ = self.gate(hidden_states)  # outside the split MoE op (expert cache), see MoERunner.gate_outside
         final_hidden_states = self.experts(
-            hidden_states=hidden_states, router_logits=hidden_states
+            hidden_states=hidden_states, router_logits=router_logits
         )
 
         if self.is_sequence_parallel:
