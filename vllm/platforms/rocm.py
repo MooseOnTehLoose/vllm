@@ -773,6 +773,13 @@ class RocmPlatform(Platform):
             and AttentionBackendEnum.ROCM_ATTN in backend_priorities
             and AttentionBackendEnum.TRITON_ATTN in backend_priorities
             and attn_selector_config.kv_cache_dtype != "fp8_e5m2"
+            # The MoE expert cache runs the attention op eagerly in every layer
+            # (a graph splitting op), where the Triton launch path costs more
+            # host time than ROCM_ATTN: keep ROCM_ATTN first when it is on.
+            and not (
+                vllm_config is not None
+                and vllm_config.offload_config.moe_expert_cache_size > 0
+            )
         ):
             # Swap the two so every other backend keeps its position.
             rocm_idx = backend_priorities.index(AttentionBackendEnum.ROCM_ATTN)
